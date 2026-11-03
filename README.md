@@ -8,7 +8,7 @@
 
 **RepoTunnel is a local-first desktop gateway for MCP-compatible AI clients.**
 
-[![Release](https://img.shields.io/badge/release-v0.4.1-1f6feb?style=flat-square)](https://github.com/Yashwanth034/RepoTunnel/releases/tag/v0.4.1)
+[![Release](https://img.shields.io/badge/release-v0.4.2-1f6feb?style=flat-square)](https://github.com/Yashwanth034/RepoTunnel/releases/tag/v0.4.2)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-backend-000000?style=flat-square)
@@ -94,7 +94,7 @@ RepoTunnel puts a **permissioned local gateway** between the AI and your machine
 
 ### 1. Install RepoTunnel
 
-Download the package for your operating system from the [latest release](https://github.com/Yashwanth034/RepoTunnel/releases/latest), then open RepoTunnel.
+Download a Linux x64 package from the [latest release](https://github.com/Yashwanth034/RepoTunnel/releases/latest), then open RepoTunnel. Windows and macOS installers have been withdrawn pending native testing.
 
 ### 2. Approve a project
 
@@ -236,24 +236,23 @@ RepoTunnel does not attempt to bypass operating-system, Android, browser, applic
 
 ## Download
 
-**Current public release: [RepoTunnel v0.4.1](https://github.com/Yashwanth034/RepoTunnel/releases/tag/v0.4.1)**
+**Current public release: [RepoTunnel v0.4.2](https://github.com/Yashwanth034/RepoTunnel/releases/tag/v0.4.2)**
 
 | Platform | Package |
 | --- | --- |
-| **Debian / Ubuntu / Linux Mint x64** | [`.deb`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel_0.4.1_amd64.deb) |
-| **Fedora / RPM-based Linux x64** | [`.rpm`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel-0.4.1-1.x86_64.rpm) |
-| **Other compatible Linux x64** | [`.AppImage`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel_0.4.1_amd64.AppImage) |
-| **Windows x64** | [NSIS `.exe`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel_0.4.1_x64-setup.exe) · [`.msi`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel_0.4.1_x64_en-US.msi) |
-| **macOS Apple Silicon** | [`aarch64.dmg`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel_0.4.1_aarch64.dmg) |
-| **macOS Intel** | [`x64.dmg`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel_0.4.1_x64.dmg) |
+| **Debian / Ubuntu / Linux Mint x64** | [`.deb`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel_0.4.2_amd64.deb) |
+| **Fedora / RPM-based Linux x64** | [`.rpm`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel-0.4.2-1.x86_64.rpm) |
+| **Other compatible Linux x64** | [`.AppImage`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel_0.4.2_amd64.AppImage) |
 
-The release also publishes updater signatures, signed updater archives, `latest.json`, and [SHA-256 checksums](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.1/RepoTunnel-SHA256SUMS.txt).
+**Windows and macOS installers are currently unavailable** in all published releases pending native installation and security verification.
+
+The release also provides Linux updater signatures, `latest.json`, and [SHA-256 checksums](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel-SHA256SUMS.txt).
 
 No RepoTunnel account is required.
 
 ### Platform status
 
-RepoTunnel packages Linux, Windows, and both macOS architectures, but packaging does not imply identical native automation coverage.
+RepoTunnel currently distributes Linux x64 packages only. Windows and macOS code paths remain in development, but their installers are withheld until verified on native systems.
 
 - **Linux** is the primary live-validated development platform. Full managed-process reattachment after a complete RepoTunnel restart is currently Linux-only.
 - **Windows** uses AppContainer + Job Object command isolation. Native UI Automation adapters exist and require native compatibility validation.

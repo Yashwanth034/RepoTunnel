@@ -211,8 +211,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p platform-artifacts
+          # Publish only Linux packages and their matching updater signatures.
+          # Excludes transient control.tar.gz/data.tar.gz package-inspection files.
           find src-tauri/target/release/bundle -type f \
-            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.sig' -o -name '*.tar.gz' \) \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.deb.sig' -o -name '*.rpm.sig' -o -name '*.AppImage.sig' \) \
             -exec cp {} platform-artifacts/ \;
           test "$(find platform-artifacts -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) | wc -l)" -ge 3
           test "$(find platform-artifacts -type f -name '*.sig' | wc -l)" -ge 3
@@ -295,7 +297,9 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
 
   windows:
-    name: Windows x64
+    name: Windows x64 (installer withheld pending native acceptance)
+    # Do not build or publish Windows installers until native acceptance is approved.
+    if: ${{ false }}
     runs-on: windows-latest
     timeout-minutes: 150
     env:
@@ -367,7 +371,9 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS ${{ matrix.name }}
+    name: macOS ${{ matrix.name }} (installer withheld pending native acceptance)
+    # Source-only validation remains in cross-platform-source.yml.
+    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
@@ -509,9 +515,10 @@ jobs:
   release:
     name: Publish release
     # Manual dispatch validates and builds only. Publication requires an
-    # explicit version tag and successful platform/security gates.
+    # explicit version tag and successful Linux/security gates.
+    # Windows/macOS installer jobs are intentionally excluded while unverified.
     if: github.ref_type == 'tag'
-    needs: [quality, linux, windows_checks, windows, macos]
+    needs: [quality, linux]
     concurrency:
       group: repotunnel-release-publication
       cancel-in-progress: false
@@ -532,7 +539,16 @@ jobs:
         run: |
           mkdir -p release-files
           find release-artifacts -type f -exec cp {} release-files/ \;
-          test "$(find release-files -maxdepth 1 -type f | wc -l)" -ge 14
+          # Fail closed if any non-Linux package, updater archive, or stray
+          # package-inspection file reaches the publication stage.
+          if find release-files -maxdepth 1 -type f ! \( \
+              -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o \
+              -name '*.deb.sig' -o -name '*.rpm.sig' -o -name '*.AppImage.sig' \
+            \) -print -quit | grep -q .; then
+            echo "STOP: only Linux packages and their updater signatures may be published." >&2
+            exit 1
+          fi
+          test "$(find release-files -maxdepth 1 -type f | wc -l)" -ge 6
           VERSION="$(node -p "require('./package.json').version")"
           RELEASE_TAG="v${VERSION}"
           echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"

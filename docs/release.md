@@ -1,6 +1,6 @@
 # RepoTunnel Release and Auto-Update Guide
 
-RepoTunnel publishes desktop releases through GitHub Releases. Linux produces Debian (`.deb`), RPM (`.rpm`) and AppImage packages, Windows produces NSIS and MSI installers, and macOS produces DMG packages plus signed updater application archives.
+RepoTunnel currently publishes **Linux x64 only** through GitHub Releases: Debian (`.deb`), RPM (`.rpm`), and AppImage packages with signed updater metadata. Windows and macOS installers/updater archives have been withdrawn pending native acceptance testing; their source code and separate validation checks remain.
 
 The in-app updater is deliberately separate from RepoTunnel's MCP, Direct HTTPS, OAuth, AI Workspace and project data. Installing a newer application package must not replace the RepoTunnel application-data directory.
 
@@ -59,10 +59,10 @@ Treat the updater private key as a long-term release identity. Losing it prevent
 `.github/workflows/platform-build.yml` performs the release pipeline:
 
 1. Run an authorized **`workflow_dispatch` rehearsal** on the intended release branch. Manual dispatch can test signed packaging but **cannot publish** a release.
-2. Run Quality/security plus Linux, Windows validation, Windows packaging, and both macOS native packaging jobs. Rust sandbox tests run serially; the Ubuntu Quality runner uses restricted Bubblewrap/AppArmor support and fails closed if unavailable.
+2. Run Quality/security and Linux signed-package jobs. Separate Windows/macOS source validation remains available, but their installer jobs are disabled pending native acceptance. Rust sandbox tests run serially; the Ubuntu Quality runner uses restricted Bubblewrap/AppArmor support and fails closed if unavailable.
 3. Review the release candidate and CI evidence; merge the approved PR into `main` without overwriting existing tags.
 4. Create the exact, new, immutable `v<version>` tag on the **verified merge commit**. The tag-triggered workflow repeats all required quality and package checks before publication.
-5. After all six prerequisite jobs succeed, collect the artifacts, verify signatures, generate `latest.json` and `RepoTunnel-SHA256SUMS.txt`, and publish the GitHub Release.
+5. After the Linux and Quality/security prerequisite jobs succeed, collect only Linux packages and their signatures, generate a Linux-only `latest.json` and `RepoTunnel-SHA256SUMS.txt`, and publish the GitHub Release.
 6. Verify the public release's version,  checksums, updater artifact URLs and signatures against what was uploaded.
 
 **Protected tags:** Manual dispatch cannot publish or move tags. Never force-move, delete or reuse an existing release tag.
@@ -77,18 +77,17 @@ The updater verifies the artifact signature with the public key embedded in Repo
 
 ## Platform coverage
 
-Auto Update is one cross-platform RepoTunnel feature, not a Linux-only implementation. The release pipeline builds and verifies the updater on native GitHub-hosted operating systems:
+RepoTunnel contains cross-platform updater code, but **only Linux x64 artifacts are currently distributed**:
 
 - Linux x64: Debian, RPM and AppImage, each with updater signatures.
-- Windows x64: NSIS and MSI, each with updater signatures, built and tested on a Windows runner.
-- macOS Apple Silicon: DMG plus signed `.app.tar.gz` updater archive on an arm64 macOS runner.
-- macOS Intel: DMG plus signed `.app.tar.gz` updater archive on an Intel macOS runner.
+- Windows x64: native source checks remain available; NSIS/MSI installers are withheld pending native installation acceptance.
+- macOS Apple Silicon and Intel: native source checks remain available; DMGs and signed `.app.tar.gz` updater archives are withheld pending native installation acceptance.
 
 Linux development can validate the shared updater logic and release metadata, but installation/runtime behavior must be checked on the applicable native OS. CI packaging and tests do not replace installed-app acceptance checks. Exercise **Check for updates -> Update & Restart -> persisted-state health check** only on operating systems where RepoTunnel permits in-app installation. **macOS currently supports update discovery but blocks in-app installation** pending verified recovery; test DMG installation separately.
 
 ### macOS install safety gate
 
-Signed update discovery and macOS release artifacts are enabled, but the current RepoTunnel safety policy intentionally blocks in-app installation on macOS because a failed application replacement must not be allowed to remove the working installed `.app`.
+macOS source validation is available, but public macOS release artifacts are withheld. The current RepoTunnel safety policy also intentionally blocks in-app installation on macOS because a failed application replacement must not be allowed to remove the working installed `.app`.
 
 Do not expose **Update & Restart** on macOS until RepoTunnel's current updater stack has a verified restore-on-failure path (either through an upstream fix or an independently validated RepoTunnel recovery implementation). Before removing the gate, run native macOS failure-injection testing as well as the normal patch-update acceptance test.
 
@@ -123,9 +122,9 @@ Any future data-schema migration must be backward-aware, tested independently, a
 2. Verify the updater signing configuration is available to the release workflow.
 3. For a separately **approved future release**, synchronize version files and update `CHANGELOG.md`.
 4. Run validation and the applicable live acceptance checks. Confirm the intended Git publication and tag-protection operations have been authorized.
-5. Run an authorized `workflow_dispatch` rehearsal on the release branch; it cannot publish. Validate quality and all native package jobs.
+5. Run an authorized `workflow_dispatch` rehearsal on the release branch; it cannot publish. Validate quality and Linux signed-package jobs; validate Windows/macOS source separately before re-enabling installers.
 6. Merge the verified release PR, create the new matching immutable version tag on the merge commit, and verify that the tag-triggered workflow passes before publication.
 7. Verify updater manifests, signatures, checksums, and asset lists. Exclude package-inspection leftovers.
-8. Test clean packages on each native platform available for acceptance.
+8. Test clean Linux packages on Linux; do not restore Windows/macOS distribution until each has passed separate native installation and security acceptance.
 9. Exercise in-app installation only where enabled; preserve the current macOS install safety gate.
 10. Confirm RepoTunnel restarts with its projects, security settings, Direct HTTPS, and continuity data intact.

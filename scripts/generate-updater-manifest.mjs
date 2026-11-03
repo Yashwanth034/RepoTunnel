@@ -66,14 +66,14 @@ const requiredTargets = [
   "linux-x86_64-deb",
   "linux-x86_64-rpm",
   "linux-x86_64-appimage",
-  "windows-x86_64-nsis",
-  "windows-x86_64-msi",
-  "darwin-aarch64-app",
-  "darwin-x86_64-app",
 ];
 const missing = requiredTargets.filter((target) => !platforms[target]);
 if (missing.length) {
   fail(`Missing signed updater artifacts for: ${missing.join(", ")}`);
+}
+const unsupportedTargets = Object.keys(platforms).filter((target) => !target.startsWith("linux-"));
+if (unsupportedTargets.length) {
+  fail(`Windows/macOS updater publishing is disabled pending native acceptance: ${unsupportedTargets.join(", ")}`);
 }
 
 const packageJson = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
