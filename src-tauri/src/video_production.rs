@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command},
     sync::{
@@ -455,11 +455,10 @@ fn standalone_project_root(
 fn standalone_identity_matches(root: &Path, project_id: &str) -> bool {
     let manifest = root.join(MANIFEST_FILE);
     let marker = root.join(STANDALONE_MARKER_FILE);
-    let marker_matches = fs::symlink_metadata(&marker)
-        .ok()
-        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
-        .and_then(|_| fs::read_to_string(&marker).ok())
-        .is_some_and(|value| value.trim() == project_id);
+    let marker_matches =
+        read_project_file_text(root, &marker, 128, "Video Project identity marker")
+            .ok()
+            .is_some_and(|(value, _)| value.trim() == project_id);
     marker_matches
         && load_manifest(&manifest)
             .map(|project| project.id == project_id)
@@ -539,9 +538,139 @@ fn save_manifest(root: &Path, project: &VideoProductionProject) -> Result<(), St
     write_atomic(&manifest_path(root), &bytes)
 }
 
+const MAX_PROJECT_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn read_project_file_text(
+    root: &Path,
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(String, fs::Metadata), String> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("Could not inspect Video Project root: {error}"))?;
+    let before = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect {label}: {error}"))?;
+    if before.file_type().is_symlink() || !before.is_file() || before.len() > max_bytes {
+        return Err(format!(
+            "{label} is not a safe regular file or exceeds its size limit."
+        ));
+    }
+
+    let expected_path = path
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve {label}: {error}"))?;
+    let expected_relative = expected_path
+        .strip_prefix(&root)
+        .map_err(|_| format!("{label} escaped the Video Project directory."))?;
+    if crate::access::is_sensitive_path(expected_relative) {
+        return Err(format!("{label} resolves to a protected path."));
+    }
+    let expected_metadata = fs::metadata(&expected_path)
+        .map_err(|error| format!("Could not inspect resolved {label}: {error}"))?;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Could not safely open {label}: {error}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened {label}: {error}"))?;
+    if !opened.is_file() || opened.len() > max_bytes {
+        return Err(format!(
+            "{label} is not a safe regular file or exceeds its size limit."
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev()
+            || before.ino() != opened.ino()
+            || expected_metadata.dev() != opened.dev()
+            || expected_metadata.ino() != opened.ino()
+            || opened.nlink() != 1
+        {
+            return Err(format!(
+                "{label} changed identity or has unsafe hard links."
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || (expected_metadata.file_index().is_some()
+                && expected_metadata.file_index() != opened.file_index())
+            || (expected_metadata.volume_serial_number().is_some()
+                && expected_metadata.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err(format!("{label} changed identity or is a reparse point."));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|error| format!("Could not verify opened {label}: {error}"))?;
+        let opened_path = opened_path
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(PathBuf::from)
+            .unwrap_or(opened_path);
+        let relative = opened_path
+            .strip_prefix(&root)
+            .map_err(|_| format!("Opened {label} escaped the Video Project directory."))?;
+        if crate::access::is_sensitive_path(relative) {
+            return Err(format!("Opened {label} resolves to a protected path."));
+        }
+    }
+
+    let mut contents = String::new();
+    (&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut contents)
+        .map_err(|error| format!("Could not read {label}: {error}"))?;
+    let after = file
+        .metadata()
+        .map_err(|error| format!("Could not recheck opened {label}: {error}"))?;
+    if contents.len() as u64 != opened.len()
+        || after.len() != opened.len()
+        || after.modified().ok() != opened.modified().ok()
+        || contents.len() as u64 > max_bytes
+    {
+        return Err(format!("{label} changed while it was being read."));
+    }
+    Ok((contents, after))
+}
+
 fn load_manifest(path: &Path) -> Result<VideoProductionProject, String> {
-    let contents = fs::read_to_string(path)
-        .map_err(|error| format!("Could not read video project manifest: {error}"))?;
+    let root = path
+        .parent()
+        .ok_or_else(|| "Could not resolve Video Project manifest directory.".to_string())?;
+    let (contents, _) = read_project_file_text(
+        root,
+        path,
+        MAX_PROJECT_METADATA_BYTES,
+        "Video Project manifest",
+    )?;
     let project: VideoProductionProject = serde_json::from_str(&contents)
         .map_err(|error| format!("Video project manifest is invalid: {error}"))?;
     if project.schema_version != SCHEMA_VERSION {
@@ -869,15 +998,8 @@ fn scene_file(
     resolve_project_path(workspace, project, &relative, operation, must_exist)
 }
 
-fn load_scene_file(path: &Path) -> Result<VideoProductionScene, String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("Could not inspect Video Project scene: {error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 4 * 1024 * 1024
-    {
-        return Err("Video Project scene is not a safe regular file.".to_string());
-    }
-    let content = fs::read_to_string(path)
-        .map_err(|error| format!("Could not read Video Project scene: {error}"))?;
+fn load_scene_file(root: &Path, path: &Path) -> Result<VideoProductionScene, String> {
+    let (content, _) = read_project_file_text(root, path, 4 * 1024 * 1024, "Video Project scene")?;
     serde_json::from_str(&content)
         .map_err(|error| format!("Video Project scene JSON is invalid: {error}"))
 }
@@ -900,8 +1022,9 @@ pub(crate) fn upsert_scene(
         AccessOperation::Write,
         false,
     )?;
+    let read_root = project_root(workspace, &project, AccessOperation::Read)?;
     let existing = if path.exists() {
-        Some(load_scene_file(&path)?)
+        Some(load_scene_file(&read_root, &path)?)
     } else {
         None
     };
@@ -987,8 +1110,9 @@ pub(crate) fn get_scene(
     scene_id: &str,
 ) -> Result<VideoProductionScene, String> {
     let project = get_project(workspace, project_id)?;
+    let root = project_root(workspace, &project, AccessOperation::Read)?;
     let path = scene_file(workspace, &project, scene_id, AccessOperation::Read, true)?;
-    load_scene_file(&path)
+    load_scene_file(&root, &path)
 }
 
 pub(crate) fn list_scenes(
@@ -996,6 +1120,7 @@ pub(crate) fn list_scenes(
     project_id: &str,
 ) -> Result<Vec<VideoProductionScene>, String> {
     let project = get_project(workspace, project_id)?;
+    let root = project_root(workspace, &project, AccessOperation::Read)?;
     let directory = scene_directory(workspace, &project, AccessOperation::Read)?;
     if !directory.exists() {
         return Ok(Vec::new());
@@ -1014,7 +1139,7 @@ pub(crate) fn list_scenes(
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(scene) = load_scene_file(&path) {
+        if let Ok(scene) = load_scene_file(&root, &path) {
             scenes.push(scene);
         }
     }
@@ -1052,11 +1177,12 @@ fn mutate_scene(
     mutate: impl FnOnce(&mut VideoProductionScene),
 ) -> Result<Option<VideoProductionScene>, String> {
     let project = get_project(workspace, project_id)?;
+    let root = project_root(workspace, &project, AccessOperation::Read)?;
     let path = scene_file(workspace, &project, scene_id, AccessOperation::Write, false)?;
     if !path.exists() {
         return Ok(None);
     }
-    let mut scene = load_scene_file(&path)?;
+    let mut scene = load_scene_file(&root, &path)?;
     mutate(&mut scene);
     scene.updated_at = now_millis()?;
     let bytes = serde_json::to_vec_pretty(&scene)
@@ -1202,6 +1328,7 @@ pub(crate) fn read_project_text_file(
     relative_path: &str,
 ) -> Result<String, String> {
     let project = get_project(workspace, project_id)?;
+    let root = project_root(workspace, &project, AccessOperation::Read)?;
     let path = resolve_project_path(
         workspace,
         &project,
@@ -1212,16 +1339,13 @@ pub(crate) fn read_project_text_file(
     if project_file_kind(&path) != "text" && project_file_kind(&path) != "subtitle" {
         return Err("This Video Project file is not a text-editable format.".to_string());
     }
-    let metadata = fs::symlink_metadata(&path)
-        .map_err(|error| format!("Could not inspect Video Project text file: {error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 8 * 1024 * 1024
-    {
-        return Err(
-            "Video Project text file is unavailable or exceeds the 8 MiB safety limit.".to_string(),
-        );
-    }
-    fs::read_to_string(&path)
-        .map_err(|error| format!("Could not read Video Project text file: {error}"))
+    let (contents, _) = read_project_file_text(
+        &root,
+        &path,
+        MAX_PROJECT_METADATA_BYTES,
+        "Video Project text file",
+    )?;
+    Ok(contents)
 }
 
 const IMPORT_MAX_FILES: usize = 256;
@@ -1285,6 +1409,135 @@ fn collect_import_files(
         output.push((path, kind, destination, metadata.len()));
     }
     Ok(())
+}
+
+fn copy_selected_media_file(
+    selected_root: &Path,
+    source: &Path,
+    destination: &Path,
+    expected_size: u64,
+) -> Result<(), String> {
+    let root = selected_root
+        .canonicalize()
+        .map_err(|error| format!("Could not verify selected media folder: {error}"))?;
+    let before = fs::symlink_metadata(source)
+        .map_err(|error| format!("Could not inspect selected media file: {error}"))?;
+    if before.file_type().is_symlink() || !before.is_file() || before.len() != expected_size {
+        return Err("Selected media file changed or is not a regular file.".to_string());
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut input = options
+        .open(source)
+        .map_err(|error| format!("Could not safely open selected media file: {error}"))?;
+    let opened = input
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened selected media file: {error}"))?;
+    if !opened.is_file() || opened.len() != expected_size {
+        return Err("Selected media file changed while it was being opened.".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Err("Selected media file changed identity or has unsafe hard links.".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err("Selected media file changed identity or is a reparse point.".into());
+        }
+    }
+
+    let named = source
+        .canonicalize()
+        .map_err(|error| format!("Could not recheck selected media path: {error}"))?;
+    let named_relative = named
+        .strip_prefix(&root)
+        .map_err(|_| "Selected media file escaped the chosen folder.".to_string())?;
+    if crate::access::is_sensitive_path(named_relative) {
+        return Err("Selected media file resolves to a protected path.".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened_path = fs::read_link(format!("/proc/self/fd/{}", input.as_raw_fd()))
+            .map_err(|error| format!("Could not verify opened selected media file: {error}"))?;
+        let opened_path = opened_path
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(PathBuf::from)
+            .unwrap_or(opened_path);
+        let opened_relative = opened_path
+            .strip_prefix(&root)
+            .map_err(|_| "Opened media file escaped the chosen folder.".to_string())?;
+        if crate::access::is_sensitive_path(opened_relative) {
+            return Err("Opened media file resolves to a protected path.".to_string());
+        }
+    }
+    crate::access::ensure_opened_host_file_not_sensitive(&input)?;
+
+    let mut destination_options = OpenOptions::new();
+    destination_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        destination_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let result = (|| -> Result<(), String> {
+        let mut output = destination_options
+            .open(destination)
+            .map_err(|error| format!("Could not create imported media file: {error}"))?;
+        let copied = std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("Could not import selected media file: {error}"))?;
+        let after = input
+            .metadata()
+            .map_err(|error| format!("Could not recheck selected media file: {error}"))?;
+        if copied != expected_size
+            || after.len() != expected_size
+            || after.modified().ok() != opened.modified().ok()
+            || after.len() != opened.len()
+        {
+            return Err("Selected media file changed while being imported.".to_string());
+        }
+        output
+            .set_permissions(opened.permissions())
+            .map_err(|error| format!("Could not preserve imported media permissions: {error}"))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("Could not flush imported media file: {error}"))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
 }
 
 fn safe_import_filename(path: &Path, fallback: &str) -> String {
@@ -1391,7 +1644,7 @@ pub(crate) fn import_folder(
         let mut audio_preview_relative: Option<String> = None;
         let mut subtitle_relative: Option<String> = None;
 
-        for (source_path, kind, destination, _) in files {
+        for (source_path, kind, destination, expected_size) in files {
             let destination_dir = root.join(destination);
             fs::create_dir_all(&destination_dir)
                 .map_err(|error| format!("Could not prepare imported media folder: {error}"))?;
@@ -1404,9 +1657,9 @@ pub(crate) fn import_folder(
             };
             let filename = safe_import_filename(&source_path, fallback);
             let target = next_import_target(&destination_dir, &filename);
-            fs::copy(&source_path, &target).map_err(|error| {
-                format!("Could not import '{}': {error}", source_path.display())
-            })?;
+            copy_selected_media_file(&source, &source_path, &target, expected_size).map_err(
+                |error| format!("Could not import '{}': {error}", source_path.display()),
+            )?;
 
             let relative_inside_project = target
                 .strip_prefix(&root)
@@ -1436,9 +1689,12 @@ pub(crate) fn import_folder(
                 if extension == "vtt" {
                     subtitle_relative = Some(relative_inside_project.clone());
                 } else if extension == "srt" {
-                    let source_text = fs::read_to_string(&target).map_err(|error| {
-                        format!("Could not read imported SRT subtitles: {error}")
-                    })?;
+                    let (source_text, _) = read_project_file_text(
+                        &root,
+                        &target,
+                        8 * 1024 * 1024,
+                        "Imported SRT subtitles",
+                    )?;
                     let vtt_target = next_import_target(&root.join("subtitles"), "imported.vtt");
                     write_atomic(&vtt_target, srt_to_vtt(&source_text).as_bytes())?;
                     let vtt_relative = vtt_target
@@ -1687,13 +1943,12 @@ pub(crate) fn read_document(
     let project = get_project(workspace, project_id)?;
     let root = project_root(workspace, &project, AccessOperation::Read)?;
     let target = root.join(relative_document);
-    let content = fs::read_to_string(&target)
-        .map_err(|error| format!("Could not read Video Project {document}: {error}"))?;
-    let metadata = fs::metadata(&target)
-        .map_err(|error| format!("Could not inspect Video Project {document}: {error}"))?;
-    if metadata.len() > 8 * 1024 * 1024 {
-        return Err("Video Project document exceeds the 8 MiB safety limit.".to_string());
-    }
+    let (content, metadata) = read_project_file_text(
+        &root,
+        &target,
+        MAX_PROJECT_METADATA_BYTES,
+        &format!("Video Project {document}"),
+    )?;
     let updated_at = metadata
         .modified()
         .ok()
@@ -2871,6 +3126,55 @@ pub(crate) fn stop_all_activity() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_media_import_copies_only_the_opened_file_inside_the_chosen_folder() {
+        use std::os::unix::fs::MetadataExt;
+
+        let selected = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let source = selected.path().join("clip.mp4");
+        std::fs::write(&source, b"video-data").unwrap();
+        let destination = output.path().join("clip.mp4");
+
+        super::copy_selected_media_file(
+            selected.path(),
+            &source,
+            &destination,
+            b"video-data".len() as u64,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"video-data");
+
+        let secret = selected.path().join(".env");
+        std::fs::write(&secret, b"TOKEN=private").unwrap();
+        let alias = selected.path().join("movie.mp4");
+        std::fs::hard_link(&secret, &alias).unwrap();
+        let rejected_alias = output.path().join("alias.mp4");
+        assert!(super::copy_selected_media_file(
+            selected.path(),
+            &alias,
+            &rejected_alias,
+            b"TOKEN=private".len() as u64,
+        )
+        .is_err());
+        assert!(!rejected_alias.exists());
+        assert_eq!(std::fs::metadata(&secret).unwrap().nlink(), 2);
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.mp4");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        let rejected_outside = output.path().join("outside.mp4");
+        assert!(super::copy_selected_media_file(
+            selected.path(),
+            &outside_file,
+            &rejected_outside,
+            b"outside".len() as u64,
+        )
+        .is_err());
+        assert!(!rejected_outside.exists());
+    }
+
     #[test]
     fn owned_app_recording_shutdown_matches_only_exact_workspace_and_session() {
         let status = super::VideoRecordingStatus {
@@ -3032,9 +3336,10 @@ mod tests {
     use super::{
         create_project, create_project_with_mode, delete_project, get_scene, import_folder,
         list_project_files, list_projects, list_scenes, project_root as resolve_project_root,
-        read_document, record_scene_narration, record_scene_render, set_project_pinned,
-        set_resource_policy, upsert_scene, write_document, VideoProductionResourcePolicy,
-        VideoProductionSceneInput, PROJECT_DIRECTORIES, STORY_DIRECTORIES,
+        read_document, read_project_file_text, record_scene_narration, record_scene_render,
+        set_project_pinned, set_resource_policy, upsert_scene, write_document,
+        VideoProductionResourcePolicy, VideoProductionSceneInput, PROJECT_DIRECTORIES,
+        STORY_DIRECTORIES,
     };
 
     #[cfg(target_os = "linux")]
@@ -3067,6 +3372,40 @@ mod tests {
             command_policy: CommandPolicy::Automatic,
         };
         (root, workspace)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_text_reader_rejects_sensitive_aliases_and_outside_paths() {
+        use std::os::unix::fs::symlink;
+
+        let (root, _workspace) = temp_workspace(false);
+        let ordinary = root.join("script.md");
+        fs::write(&ordinary, "safe project text").unwrap();
+        let (content, metadata) =
+            read_project_file_text(&root, &ordinary, 1024, "test document").unwrap();
+        assert_eq!(content, "safe project text");
+        assert_eq!(metadata.len(), content.len() as u64);
+
+        let secret = root.join(".env");
+        fs::write(&secret, "TOKEN=private").unwrap();
+        let symlink_path = root.join("symlink.md");
+        symlink(&secret, &symlink_path).unwrap();
+        assert!(read_project_file_text(&root, &symlink_path, 1024, "test document").is_err());
+
+        let hardlink_path = root.join("hardlink.md");
+        fs::hard_link(&secret, &hardlink_path).unwrap();
+        assert!(read_project_file_text(&root, &hardlink_path, 1024, "test document").is_err());
+
+        let outside = std::env::temp_dir().join(format!(
+            "repotunnel-video-outside-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&outside, "outside project").unwrap();
+        assert!(read_project_file_text(&root, &outside, 1024, "test document").is_err());
+        let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

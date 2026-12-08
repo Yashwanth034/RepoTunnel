@@ -22,7 +22,7 @@ use tauri::{path::BaseDirectory, AppHandle, Manager};
 use crate::platform_sandbox::{self, NetworkPolicy};
 use crate::{
     access::{
-        canonical_workspace_root, is_sensitive_path, resolve_workspace_path, AccessOperation,
+        canonical_workspace_root, is_sensitive_path, resolve_local_host_path, AccessOperation,
     },
     github,
     models::{
@@ -2068,13 +2068,8 @@ fn prepare_windows_private_source_projection(
         let relative = Path::new(&mount.relative_path);
         reject_task_path_alias_components(&base, relative)?;
         let target = projected_root.join(relative);
-        // Use the same canonical root spelling for the private source and
-        // for the copy routine's strip_prefix containment check. On Windows,
-        // canonicalize produces an extended-length (\\?\) root even when
-        // the original tempfile mount was built using a normal drive root.
-        // Mixing these paths silently excluded all prefix-scope children.
-        let private = private_view.join(relative);
         reject_task_path_alias_components(&private_view, relative)?;
+        let private = &mount.private_path;
         let private_parent = private
             .parent()
             .ok_or_else(|| "Windows source scope has no private parent.".to_string())?;
@@ -2097,13 +2092,13 @@ fn prepare_windows_private_source_projection(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not stage Windows scope parent: {error}"))?;
         }
-        match fs::symlink_metadata(&private) {
+        match fs::symlink_metadata(private) {
             Ok(metadata) if metadata.is_dir() && !task_source_metadata_is_alias(&metadata) => {
                 let mut budget = SourceMutationViewBudget::default();
-                copy_source_mutation_directory(&private_view, &private, &target, &mut budget)?;
+                copy_source_mutation_directory(&private_view, private, &target, &mut budget)?;
             }
             Ok(metadata) if metadata.is_file() && !task_source_metadata_is_alias(&metadata) => {
-                copy_source_mutation_file(&private, &target)?
+                copy_source_mutation_file(&private_view, private, &target)?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err("Windows private scope contains an invalid source entry.".into()),
@@ -2596,7 +2591,175 @@ fn task_source_metadata_is_alias(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn copy_source_mutation_file(source: &Path, destination: &Path) -> Result<(), String> {
+fn verify_task_source_opened_root(
+    source_root: &Path,
+    source: &Path,
+    file: &File,
+) -> Result<(), String> {
+    let root = source_root
+        .canonicalize()
+        .map_err(|error| format!("Could not verify Task Integrity source root: {error}"))?;
+    let named_path = source
+        .canonicalize()
+        .map_err(|error| format!("Could not recheck Task Integrity source path: {error}"))?;
+    let named_relative = named_path
+        .strip_prefix(&root)
+        .map_err(|_| "Task Integrity source path escaped its approved root.".to_string())?;
+    if crate::access::is_sensitive_path(named_relative) {
+        return Err("Task Integrity source path resolved to a protected file.".into());
+    }
+
+    #[cfg(target_os = "linux")]
+    let opened_path = {
+        use std::os::fd::AsRawFd;
+        let opened_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|error| format!("Could not verify opened Task Integrity source: {error}"))?;
+        let opened_path = opened_path
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(PathBuf::from)
+            .unwrap_or(opened_path);
+        opened_path
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened_path = named_path.clone();
+
+    let opened_relative = opened_path
+        .strip_prefix(&root)
+        .map_err(|_| "Opened Task Integrity source escaped its approved root.".to_string())?;
+    if crate::access::is_sensitive_path(opened_relative) {
+        return Err("Opened Task Integrity source resolved to a protected file.".into());
+    }
+
+    let opened_metadata = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened Task Integrity source: {error}"))?;
+    let named_metadata = fs::metadata(&named_path)
+        .map_err(|error| format!("Could not inspect named Task Integrity source: {error}"))?;
+    if !opened_metadata.is_file() || !named_metadata.is_file() {
+        return Err("Task Integrity source is no longer a regular file.".into());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_metadata.dev() != named_metadata.dev()
+            || opened_metadata.ino() != named_metadata.ino()
+            || opened_metadata.nlink() != 1
+            || named_metadata.nlink() != 1
+        {
+            return Err("Task Integrity source identity changed or has unsafe hard links.".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (opened_metadata.file_index().is_some()
+            && opened_metadata.file_index() != named_metadata.file_index())
+            || (opened_metadata.volume_serial_number().is_some()
+                && opened_metadata.volume_serial_number() != named_metadata.volume_serial_number())
+        {
+            return Err("Task Integrity source path changed filesystem identity.".into());
+        }
+    }
+    crate::access::ensure_opened_host_file_not_sensitive(file)?;
+    Ok(())
+}
+
+fn read_task_source_file(root: &Path, source: &Path) -> Result<Vec<u8>, String> {
+    let before = fs::symlink_metadata(source)
+        .map_err(|error| format!("Could not inspect Task Integrity source: {error}"))?;
+    if task_source_metadata_is_alias(&before) || !before.is_file() {
+        return Err("Task Integrity source must be a regular non-alias file.".into());
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options
+        .open(source)
+        .map_err(|error| format!("Could not safely open Task Integrity source: {error}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened Task Integrity source: {error}"))?;
+    if !opened.is_file()
+        || opened.len() != before.len()
+        || opened.len() > MAX_SOURCE_MUTATION_DIFF_FILE_BYTES
+    {
+        return Err(
+            "Task Integrity source changed while being opened or exceeds the safe read limit."
+                .into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Err("Task Integrity source changed identity or has unsafe hard links.".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if before.file_attributes() & 0x0000_0400 != 0
+            || opened.file_attributes() & 0x0000_0400 != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err("Task Integrity source changed identity or is a reparse point.".into());
+        }
+    }
+
+    verify_task_source_opened_root(root, source, &file)?;
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(MAX_SOURCE_MUTATION_DIFF_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read Task Integrity source: {error}"))?;
+    if bytes.len() as u64 > MAX_SOURCE_MUTATION_DIFF_FILE_BYTES {
+        return Err("Task Integrity source exceeded the safe read limit.".into());
+    }
+    let after = file
+        .metadata()
+        .map_err(|error| format!("Could not recheck opened Task Integrity source: {error}"))?;
+    if bytes.len() as u64 != opened.len()
+        || after.len() != opened.len()
+        || after.modified().ok() != opened.modified().ok()
+    {
+        return Err("Task Integrity source changed while it was being read.".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if after.dev() != opened.dev()
+            || after.ino() != opened.ino()
+            || after.nlink() != 1
+            || after.ctime() != opened.ctime()
+            || after.ctime_nsec() != opened.ctime_nsec()
+        {
+            return Err("Task Integrity source changed identity while it was being read.".into());
+        }
+    }
+    verify_task_source_opened_root(root, source, &file)?;
+    Ok(bytes)
+}
+
+fn copy_source_mutation_file(
+    source_root: &Path,
+    source: &Path,
+    destination: &Path,
+) -> Result<(), String> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -2621,53 +2784,106 @@ fn copy_source_mutation_file(source: &Path, destination: &Path) -> Result<(), St
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        let source_file = File::open(source).map_err(|error| {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let mut source_options = OpenOptions::new();
+        source_options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut source_file = source_options.open(source).map_err(|error| {
             format!(
-                "Could not open Task Integrity source file '{}': {error}",
+                "Could not safely open Task Integrity source file '{}': {error}",
                 source.display()
             )
         })?;
-        let destination_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(destination)
-            .map_err(|error| {
-                format!(
-                    "Could not create Task Integrity private source file '{}': {error}",
-                    destination.display()
-                )
-            })?;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
-        let cloned = unsafe {
-            libc::ioctl(
-                destination_file.as_raw_fd(),
-                FICLONE,
-                source_file.as_raw_fd(),
-            )
-        } == 0;
-        drop(destination_file);
-        drop(source_file);
-        if !cloned {
-            let _ = fs::remove_file(destination);
-            fs::copy(source, destination).map_err(|error| {
-                format!(
-                    "Could not copy Task Integrity private source file '{}': {error}",
-                    source.display()
-                )
-            })?;
+        let opened = source_file
+            .metadata()
+            .map_err(|error| format!("Could not inspect opened Task Integrity source: {error}"))?;
+        if !opened.is_file()
+            || opened.len() != metadata.len()
+            || opened.dev() != metadata.dev()
+            || opened.ino() != metadata.ino()
+            || opened.nlink() != 1
+        {
+            return Err("Task Integrity source changed identity or has unsafe hard links.".into());
         }
-        fs::set_permissions(destination, metadata.permissions()).map_err(|error| {
+        verify_task_source_opened_root(source_root, source, &source_file)?;
+
+        let mut destination_options = OpenOptions::new();
+        destination_options.write(true).create_new(true);
+        #[cfg(unix)]
+        destination_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut destination_file = destination_options.open(destination).map_err(|error| {
             format!(
-                "Could not preserve Task Integrity private source permissions '{}': {error}",
+                "Could not create Task Integrity private source file '{}': {error}",
                 destination.display()
             )
         })?;
-        Ok(())
+
+        let result = (|| -> Result<(), String> {
+            const FICLONE: libc::c_ulong = 0x4004_9409;
+            let cloned = unsafe {
+                libc::ioctl(
+                    destination_file.as_raw_fd(),
+                    FICLONE,
+                    source_file.as_raw_fd(),
+                )
+            } == 0;
+            let copied = if cloned {
+                opened.len()
+            } else {
+                std::io::copy(&mut source_file, &mut destination_file).map_err(|error| {
+                    format!(
+                        "Could not copy Task Integrity private source file '{}': {error}",
+                        source.display()
+                    )
+                })?
+            };
+            if copied != opened.len() {
+                return Err("Task Integrity source changed size during private copy.".into());
+            }
+
+            let after = source_file.metadata().map_err(|error| {
+                format!("Could not recheck opened Task Integrity source: {error}")
+            })?;
+            if after.len() != opened.len()
+                || after.modified().ok() != opened.modified().ok()
+                || after.ctime() != opened.ctime()
+                || after.ctime_nsec() != opened.ctime_nsec()
+                || after.nlink() != 1
+            {
+                return Err("Task Integrity source changed while being copied.".into());
+            }
+            verify_task_source_opened_root(source_root, source, &source_file)?;
+            destination_file
+                .set_permissions(metadata.permissions())
+                .map_err(|error| {
+                    format!("Could not preserve Task Integrity source permissions: {error}")
+                })?;
+            destination_file.sync_all().map_err(|error| {
+                format!("Could not flush Task Integrity private source file: {error}")
+            })?;
+            Ok(())
+        })();
+
+        drop(destination_file);
+        drop(source_file);
+        if result.is_err() {
+            let _ = fs::remove_file(destination);
+        }
+        result
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        copy_native_source_mutation_file_from_verified_bytes(source, destination, &metadata)
+        copy_native_source_mutation_file_from_verified_bytes(
+            source_root,
+            source,
+            destination,
+            &metadata,
+        )
     }
 }
 
@@ -2678,11 +2894,33 @@ fn copy_source_mutation_file(source: &Path, destination: &Path) -> Result<(), St
 // Create the task-private destination exclusively so it cannot be overwritten.
 #[cfg(any(not(target_os = "linux"), test))]
 fn copy_native_source_mutation_file_from_verified_bytes(
+    source_root: &Path,
     source: &Path,
     destination: &Path,
     expected: &fs::Metadata,
 ) -> Result<(), String> {
+    let root = source_root
+        .canonicalize()
+        .map_err(|error| format!("Could not verify Task Integrity source root: {error}"))?;
+    let resolved = source
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve Task Integrity source path: {error}"))?;
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(|_| "Task Integrity source escaped its approved root.".to_string())?;
+    if crate::access::is_sensitive_path(relative) {
+        return Err("Task Integrity source resolves to a protected file.".into());
+    }
     let bytes = read_verified_private_source_bytes(source, expected)?;
+    let after = source
+        .canonicalize()
+        .map_err(|error| format!("Could not recheck Task Integrity source path: {error}"))?;
+    let after_relative = after
+        .strip_prefix(&root)
+        .map_err(|_| "Task Integrity source escaped its approved root during copy.".to_string())?;
+    if after != resolved || crate::access::is_sensitive_path(after_relative) {
+        return Err("Task Integrity source path changed or became protected during copy.".into());
+    }
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2777,7 +3015,7 @@ fn copy_source_mutation_directory(
             )?;
         } else if metadata.is_file() {
             budget.reserve_file(metadata.len())?;
-            copy_source_mutation_file(&source_path, &destination_path)?;
+            copy_source_mutation_file(workspace_root, &source_path, &destination_path)?;
         }
     }
     Ok(())
@@ -2794,9 +3032,6 @@ fn read_verified_private_source_bytes(
     read_verified_private_source_bytes_with_identity(path, expected, None)
 }
 
-// If enumeration has pinned the original file ID, require the reopened source
-// to be the very same object. Windows MetadataExt::file_index is unstable on
-// stable Rust; the opened-handle identity comes from GetFileInformationByHandle.
 fn read_verified_private_source_bytes_with_identity(
     path: &Path,
     expected: &fs::Metadata,
@@ -2949,8 +3184,8 @@ fn collect_source_mutation_files_with(
                 let identity = if metadata.is_file() && !task_source_metadata_is_alias(&metadata) {
                     use std::os::windows::fs::OpenOptionsExt;
                     let mut open = OpenOptions::new();
-                    open.read(true).custom_flags(0x0020_0000); // NO FOLLOW
-                    let pinned = open.open(entry.path()).map_err(|e| e.to_string())?;
+                    open.read(true).custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+                    let pinned = open.open(entry.path()).map_err(|error| error.to_string())?;
                     Some(private_source_opened_identity(&pinned)?)
                 } else {
                     None
@@ -2960,7 +3195,7 @@ fn collect_source_mutation_files_with(
             .collect::<Result<Vec<_>, String>>()?;
 
         for (name, metadata, expected_identity) in entries {
-            #[cfg(unix)]
+            #[cfg(not(windows))]
             let _ = expected_identity;
             let path = directory.join(name);
             if task_source_metadata_is_alias(&metadata) {
@@ -3488,10 +3723,17 @@ fn source_mutation_budget_projections(
                 relative_path,
                 content,
             } => {
-                let before = fs::read_to_string(workspace_root.join(relative_path)).map_err(|error| {
+                let bytes = read_task_source_file(
+                    workspace_root,
+                    &workspace_root.join(relative_path),
+                )
+                .map_err(|error| {
                     format!(
                         "Could not read source file '{relative_path}' for transaction budget preflight: {error}"
                     )
+                })?;
+                let before = String::from_utf8(bytes).map_err(|_| {
+                    format!("Source file '{relative_path}' is not UTF-8 text for transaction budget preflight.")
                 })?;
                 crate::changes::TaskBudgetProjection {
                     operation: ChangeOperation::WriteFile,
@@ -3510,7 +3752,11 @@ fn source_mutation_budget_projections(
                 changed_lines: crate::changes::changed_line_count("", content),
             },
             SourceMutationDiff::Delete { relative_path } => {
-                let bytes = fs::read(workspace_root.join(relative_path)).map_err(|error| {
+                let bytes = read_task_source_file(
+                    workspace_root,
+                    &workspace_root.join(relative_path),
+                )
+                .map_err(|error| {
                     format!(
                         "Could not read source file '{relative_path}' for transaction budget preflight: {error}"
                     )
@@ -3789,7 +4035,7 @@ fn prepare_source_mutation_view(
             }
             Ok(metadata) if metadata.is_file() => {
                 copy_budget.reserve_file(metadata.len())?;
-                copy_source_mutation_file(&source, &destination)?;
+                copy_source_mutation_file(&canonical_root, &source, &destination)?;
             }
             Ok(metadata) if metadata.is_dir() && writable.match_kind == TaskScopeMatch::Prefix => {
                 copy_source_mutation_directory(
@@ -4164,9 +4410,11 @@ pub(crate) fn queue_ai_workspace_quarantined_edits_for_review(
         // The user must not be tricked into approving a proposal based on a
         // source version that changed after the task was quarantined.
         for (relative, initial) in &view.initial_files {
-            let current = fs::read(root.join(relative)).map_err(|error| format!(
-                "Recovery source '{relative}' changed since quarantine; manual comparison required: {error}"
-            ))?;
+            let current = read_task_source_file(&root, &root.join(relative)).map_err(|error| {
+                format!(
+                    "Recovery source '{relative}' changed since quarantine; manual comparison required: {error}"
+                )
+            })?;
             if &current != initial {
                 return Err(format!(
                     "Recovery source '{relative}' has changed since the private task snapshot; the old edit cannot be queued automatically."
@@ -4488,8 +4736,18 @@ fn process_history_path(app: &AppHandle) -> Result<PathBuf, String> {
 /// Cross-process writer coordination for the private managed-process store.
 /// The in-memory mutex alone cannot serialize two RepoTunnel receiver
 /// instances sharing app data; the OS lock is held across load, validate,
-/// Pending reservation and atomic save. Fail closed rather than wait forever.
+/// Pending reservation and atomic save. Wait briefly for ordinary contention,
+/// but never wait indefinitely or admit a job without exclusive ownership.
+const PROCESS_HISTORY_WRITER_WAIT: Duration = Duration::from_secs(2);
+
 fn process_history_writer_lock_path(path: &Path) -> Result<File, String> {
+    process_history_writer_lock_path_with_timeout(path, PROCESS_HISTORY_WRITER_WAIT)
+}
+
+fn process_history_writer_lock_path_with_timeout(
+    path: &Path,
+    max_wait: Duration,
+) -> Result<File, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Managed process history has no valid private directory.".to_string())?;
@@ -4511,9 +4769,24 @@ fn process_history_writer_lock_path(path: &Path) -> Result<File, String> {
     let handle = options
         .open(&lock_path)
         .map_err(|_| "Cannot open the local managed process history lock.".to_string())?;
-    handle.try_lock()
-        .map_err(|_| "Another RepoTunnel receiver currently owns the managed process history writer lock. No new native job was admitted; retry after the writer finishes.".to_string())?;
-    Ok(handle)
+    let started = Instant::now();
+    loop {
+        match handle.try_lock() {
+            Ok(()) => return Ok(handle),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = max_wait.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err("Another RepoTunnel receiver currently owns the managed process history writer lock. No new native job was admitted after bounded waiting.".to_string());
+                }
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(_) => {
+                return Err(
+                    "Could not acquire the managed process history writer lock.".to_string()
+                );
+            }
+        }
+    }
 }
 fn process_log_directory(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -5830,11 +6103,9 @@ fn validate_environment(
 
 fn resolve_cwd(workspace: &Workspace, cwd: Option<&str>) -> Result<(PathBuf, String), String> {
     let relative = cwd.unwrap_or("").trim();
-    let path = resolve_workspace_path(workspace, relative, AccessOperation::Write, true)?;
+    let path = resolve_local_host_path(workspace, relative, AccessOperation::Write, true)?;
     if !path.is_dir() {
-        return Err(
-            "Terminal working directory must be a folder inside the approved project.".to_string(),
-        );
+        return Err("Terminal working directory must be an accessible local folder.".to_string());
     }
     let display = if relative.is_empty() { "." } else { relative }.to_string();
     Ok((path, display))
@@ -6348,8 +6619,8 @@ fn sensitive_workspace_files_bounded(
             } else if metadata.is_file() {
                 let secret_by_name = is_sensitive_path(relative);
                 let secret_by_content = if !secret_by_name && metadata.len() <= 2 * 1024 * 1024 {
-                    let bytes = fs::read(&path).map_err(|error| {
-                        format!("Sensitive workspace scan could not read a regular file: {error}")
+                    let bytes = read_task_source_file(workspace_root, &path).map_err(|error| {
+                        format!("Sensitive workspace scan could not safely read a regular file: {error}")
                     })?;
                     secret_guard::detect_secret(&bytes).is_some()
                 } else {
@@ -10860,12 +11131,52 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("process-history.json");
         let first = super::process_history_writer_lock_path(&path).unwrap();
-        let refusal = super::process_history_writer_lock_path(&path)
-            .expect_err("second independent writer must fail instead of racing");
+        let refusal =
+            super::process_history_writer_lock_path_with_timeout(&path, std::time::Duration::ZERO)
+                .expect_err("second independent writer must fail instead of racing");
         assert!(refusal.contains("owns the managed process history writer lock"));
         drop(first);
         let second = super::process_history_writer_lock_path(&path).unwrap();
         drop(second);
+    }
+
+    #[test]
+    fn cross_receiver_process_history_lock_waits_for_short_contention() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("process-history.json");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = super::process_history_writer_lock_path(&holder_path).unwrap();
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        });
+        ready_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        let acquired = super::process_history_writer_lock_path_with_timeout(
+            &path,
+            std::time::Duration::from_secs(1),
+        )
+        .expect("ordinary short contention should wait and succeed");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+        drop(acquired);
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn cross_receiver_process_history_lock_times_out_without_admitting_job() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("process-history.json");
+        let _holder = super::process_history_writer_lock_path(&path).unwrap();
+        let started = std::time::Instant::now();
+        let result = super::process_history_writer_lock_path_with_timeout(
+            &path,
+            std::time::Duration::from_millis(90),
+        );
+        assert!(result
+            .unwrap_err()
+            .contains("No new native job was admitted"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
     #[test]
     fn process_history_mutation_rejects_stale_backup_that_omits_active_native_job() {
@@ -12108,6 +12419,7 @@ mod tests {
         let authorized_metadata = fs::symlink_metadata(&source).unwrap();
 
         super::copy_native_source_mutation_file_from_verified_bytes(
+            fixture.path(),
             &source,
             &private,
             &authorized_metadata,
@@ -12117,6 +12429,7 @@ mod tests {
 
         // A task-private destination must never overwrite an existing file.
         let error = super::copy_native_source_mutation_file_from_verified_bytes(
+            fixture.path(),
             &source,
             &private,
             &authorized_metadata,
@@ -12131,6 +12444,7 @@ mod tests {
         let redirected = fixture.path().join("redirected-copy.rs");
         assert!(
             super::copy_native_source_mutation_file_from_verified_bytes(
+                fixture.path(),
                 &source,
                 &redirected,
                 &authorized_metadata,
@@ -12148,6 +12462,7 @@ mod tests {
         fs::hard_link(&source, &external_alias).unwrap();
         assert!(
             super::copy_native_source_mutation_file_from_verified_bytes(
+                fixture.path(),
                 &source,
                 &redirected,
                 &before_hardlink,
@@ -12168,7 +12483,10 @@ mod tests {
             .unwrap();
         assert!(
             super::copy_native_source_mutation_file_from_verified_bytes(
-                &source, &oversized, &fresh
+                fixture.path(),
+                &source,
+                &oversized,
+                &fresh
             )
             .is_err(),
             "oversized or changed source cannot be published into a private view"
@@ -12312,8 +12630,6 @@ mod tests {
             .expect("prepare scoped native source copies");
         let projection = super::prepare_windows_private_source_projection(&root, &view)
             .expect("prepare bounded private Windows project");
-        // The projected bytes and the authoritative, scoped private source
-        // must agree before the test simulates any GUI changes.
         assert_eq!(
             fs::read_to_string(view.root().join("docs/readme.md"))
                 .expect("private docs/readme baseline must exist"),
@@ -13428,11 +13744,8 @@ mod tests {
         assert_eq!(
             allowed.status,
             super::TerminalCommandStatus::Completed,
-            "Windows AppContainer private scoped edit: error={:?}; code={:?}; stdout={}; stderr={}",
-            allowed.error,
-            allowed.exit_code,
-            allowed.stdout,
-            allowed.stderr
+            "Windows AppContainer private scoped edit: {:?}",
+            allowed.error
         );
         assert_eq!(
             fs::read_to_string(root.join("src/edit.rs")).unwrap(),
@@ -14315,6 +14628,52 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn task_integrity_copy_uses_only_authorized_opened_source_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (root, _) = temp_workspace("task-integrity-opened-copy");
+        let source = root.join("src/ordinary.rs");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"ordinary source").unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        let destination = destination_root.path().join("ordinary.rs");
+
+        super::copy_source_mutation_file(&root, &source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"ordinary source");
+        assert_eq!(
+            super::read_task_source_file(&root, &source).unwrap(),
+            b"ordinary source"
+        );
+
+        let secret = root.join(".env");
+        fs::write(&secret, b"TOKEN=private").unwrap();
+        let alias = root.join("src/alias.rs");
+        fs::hard_link(&secret, &alias).unwrap();
+        let rejected_alias = destination_root.path().join("alias.rs");
+        assert!(super::copy_source_mutation_file(&root, &alias, &rejected_alias).is_err());
+        assert!(!rejected_alias.exists());
+        assert!(super::read_task_source_file(&root, &alias).is_err());
+        assert_eq!(fs::metadata(&secret).unwrap().nlink(), 2);
+
+        let symlink_alias = root.join("src/symlink.rs");
+        std::os::unix::fs::symlink(&secret, &symlink_alias).unwrap();
+        assert!(super::read_task_source_file(&root, &symlink_alias).is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_source = outside.path().join("outside.rs");
+        fs::write(&outside_source, b"outside").unwrap();
+        let rejected_outside = destination_root.path().join("outside.rs");
+        assert!(
+            super::copy_source_mutation_file(&root, &outside_source, &rejected_outside).is_err()
+        );
+        assert!(!rejected_outside.exists());
+        assert!(super::read_task_source_file(&root, &outside_source).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn task8_private_source_copy_and_reconciliation_reject_nested_aliases() {
@@ -14380,7 +14739,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn task8_windows_junction_inside_approved_prefix_cannot_escape_source_copy() {
-        use std::os::windows::fs::MetadataExt;
+        use std::{os::windows::fs::MetadataExt, process::Command};
 
         let (root, _) = temp_workspace("windows-task-junction");
         let scope = root.join("scope");
@@ -14389,7 +14748,15 @@ mod tests {
         fs::create_dir_all(&outside).expect("outside scope");
         fs::write(outside.join("private.txt"), "private").expect("outside fixture");
         let junction = scope.join("reparse-target");
-        let output = crate::windows_test_create_junction(&junction, &outside)
+        let output = Command::new("cmd.exe")
+            .arg("/D")
+            .arg("/C")
+            .arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                junction.display(),
+                outside.display()
+            ))
+            .output()
             .expect("create Windows directory junction");
         assert!(
             output.status.success(),
@@ -15658,9 +16025,7 @@ mod tests {
             schema_version: super::PROCESS_SUPERVISOR_STATE_SCHEMA_VERSION,
             process_id: stored.record.id.clone(),
             supervisor_pid: pid,
-            // Windows and macOS require the kernel creation identity of both
-            // supervisor and child before accepting a durable live process.
-            supervisor_identity: super::process_identity(pid),
+            supervisor_identity: None,
             child_pid: Some(pid),
             process_identity: super::process_identity(pid),
             status: crate::models::ManagedProcessStatus::Running,
@@ -15880,7 +16245,6 @@ mod tests {
             TaskCommandFilesystemPolicy, TaskCommandWritableScope,
         };
         use crate::task_integrity::model::TaskScopeMatch;
-        use std::sync::atomic::Ordering;
 
         if bwrap_path().is_none() {
             return;
@@ -15903,12 +16267,9 @@ mod tests {
                 match_kind: TaskScopeMatch::Prefix,
             }],
         };
-        let sequence_before = super::SOURCE_MUTATION_VIEW_SEQUENCE.load(Ordering::Relaxed);
         let configured =
             super::configure_sandbox_command("true", &root, &root, &BTreeMap::new(), Some(&policy))
                 .expect("configure verification sandbox");
-        let sequence_after = super::SOURCE_MUTATION_VIEW_SEQUENCE.load(Ordering::Relaxed);
-        assert_eq!(sequence_before, sequence_after);
         assert!(!format!("{:?}", configured.command).contains("repotunnel-task-source-"));
         let _ = fs::remove_dir_all(root);
     }

@@ -8,7 +8,7 @@ use ring::{
     signature::{self, Ed25519KeyPair, KeyPair},
 };
 use rmcp::{
-    model::{CallToolRequestParams, CallToolResult, ClientInfo},
+    model::{CallToolRequestParams, CallToolResult, ClientConfig},
     service::RunningService,
     transport::{
         streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
@@ -152,7 +152,7 @@ const REMOTE_ALLOWED: &[&str] = &[
     "get_video_analysis_content",
 ];
 
-type Client = RunningService<RoleClient, ClientInfo>;
+type Client = RunningService<RoleClient, ClientConfig>;
 
 struct Node {
     id: String,
@@ -765,7 +765,7 @@ async fn open_verified_remote(
     let config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_string())
         .auth_header(credential.to_string());
     let transport = StreamableHttpClientTransport::with_client(remote_http_client()?, config);
-    let client = tokio::time::timeout(CONNECT_TIMEOUT, ClientInfo::default().serve(transport))
+    let client = tokio::time::timeout(CONNECT_TIMEOUT, ClientConfig::default().serve(transport))
         .await.map_err(|_| "Remote RepoTunnel MCP connection timed out.".to_string())?
         .map_err(|_| "Remote RepoTunnel rejected the connection. Check HTTPS, credential and remote access permissions.".to_string())?;
     let mut tools: Vec<String> = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
@@ -964,7 +964,7 @@ pub(crate) async fn reconnect(node_id: &str, new_credential: String) -> Result<N
 pub(crate) async fn enroll_local_test_mcp(endpoint: &str, workspace_id: &str) -> String {
     let config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_string())
         .auth_header("test-only-machine-credential");
-    let client = ClientInfo::default()
+    let client = ClientConfig::default()
         .serve(StreamableHttpClientTransport::with_client(
             remote_http_client().expect("test MCP transport must be available"),
             config,
@@ -3080,8 +3080,8 @@ mod tests {
         }
         #[rmcp::tool_handler]
         impl ServerHandler for Demo {
-            fn get_info(&self) -> rmcp::model::ServerInfo {
-                rmcp::model::ServerInfo::default()
+            fn get_info(&self) -> rmcp::model::ServerConfig {
+                rmcp::model::ServerConfig::default()
             }
         }
         let delayed_started = Arc::new(AtomicBool::new(false));
@@ -3129,7 +3129,7 @@ mod tests {
         let config = StreamableHttpClientTransportConfig::with_uri(endpoint.clone())
             .auth_header("test-token");
         let transport = StreamableHttpClientTransport::from_config(config);
-        let client = ClientInfo::default().serve(transport).await.unwrap();
+        let client = ClientConfig::default().serve(transport).await.unwrap();
         let tools = client.list_all_tools().await.unwrap();
         assert!(tools
             .iter()

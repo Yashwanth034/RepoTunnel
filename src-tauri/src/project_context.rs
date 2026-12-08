@@ -226,15 +226,16 @@ fn read_attachment(workspace: &Workspace, relative_path: &str) -> Result<String,
             MAX_ATTACHMENT_BYTES / 1024
         ));
     }
-    if project_index::is_probably_binary(&path, metadata.len())? {
+    if project_index::is_probably_binary(workspace, &path, metadata.len())? {
         return Err(format!(
             "{relative_path} is binary and was not added to model context."
         ));
     }
+    let file = File::open(&path)
+        .map_err(|error| format!("Could not open attached project file: {error}"))?;
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    File::open(&path)
-        .map_err(|error| format!("Could not open attached project file: {error}"))?
-        .take(MAX_ATTACHMENT_BYTES + 1)
+    file.take(MAX_ATTACHMENT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read attached project file: {error}"))?;
     if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
@@ -254,6 +255,7 @@ fn validate_supplied_text(
     let metadata = fs::metadata(path)
         .map_err(|error| format!("Could not inspect current editor context: {error}"))?;
     if project_index::is_probably_binary(
+        workspace,
         &resolve_workspace_path(workspace, &supplied.path, AccessOperation::Read, true)?,
         metadata.len(),
     )? {
@@ -262,17 +264,22 @@ fn validate_supplied_text(
     Ok(truncate_chars(&supplied.content, max_chars))
 }
 
-fn read_retrieval_file(path: &Path, byte_limit: usize) -> Result<String, String> {
+fn read_retrieval_file(
+    workspace: &Workspace,
+    path: &Path,
+    byte_limit: usize,
+) -> Result<String, String> {
     let metadata = fs::metadata(path)
         .map_err(|error| format!("Could not inspect a project retrieval candidate: {error}"))?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Ok(String::new());
     }
     let limit = byte_limit.min(MAX_RETRIEVAL_FILE_BYTES);
+    let file = File::open(path)
+        .map_err(|error| format!("Could not open a project retrieval candidate: {error}"))?;
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
     let mut bytes = Vec::with_capacity((metadata.len() as usize).min(limit));
-    File::open(path)
-        .map_err(|error| format!("Could not open a project retrieval candidate: {error}"))?
-        .take(limit as u64)
+    file.take(limit as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read a project retrieval candidate: {error}"))?;
     if bytes.contains(&0) {
@@ -346,7 +353,7 @@ fn retrieve(
         }
         let path = root.join(&entry.path);
         let remaining = MAX_TOTAL_RETRIEVAL_BYTES - total_bytes;
-        let content = read_retrieval_file(&path, remaining)?;
+        let content = read_retrieval_file(workspace, &path, remaining)?;
         total_bytes = total_bytes.saturating_add(content.len());
         if content.is_empty() {
             continue;
@@ -752,7 +759,8 @@ mod tests {
     };
 
     use super::{
-        build, build_general, ContextHistoryInput, ContextTextInput, ProjectContextRequest,
+        build, build_general, read_retrieval_file, ContextHistoryInput, ContextTextInput,
+        ProjectContextRequest,
     };
     use crate::models::{CommandPolicy, Workspace, WorkspaceAccessMode, WorkspaceChangePolicy};
 
@@ -810,6 +818,24 @@ mod tests {
         assert!(result.sources.is_empty());
         assert_eq!(result.history.len(), 1);
         assert!(result.warnings.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retrieval_rechecks_the_opened_file_boundary() {
+        use std::os::unix::fs::symlink;
+
+        let (root, workspace) = temp_workspace();
+        let outside = root.with_extension("outside");
+        fs::write(&outside, "private data").unwrap();
+        assert!(read_retrieval_file(&workspace, &outside, 4_096).is_err());
+
+        let alias = root.join("src/secret-alias.rs");
+        symlink(root.join(".env"), &alias).unwrap();
+        assert!(read_retrieval_file(&workspace, &alias, 4_096).is_err());
+
+        let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

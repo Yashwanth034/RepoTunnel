@@ -1065,18 +1065,6 @@ fn contract_for_active_focus(
     Ok(contract)
 }
 
-pub(crate) fn active_ai_workspace_filesystem_policy(
-    app: &AppHandle,
-    workspace_id: &str,
-    principal: &TaskPrincipal,
-) -> Result<Option<command::TaskWorkspaceFilesystemPolicy>, String> {
-    if gateway::active_task_focus(principal)?.is_none() {
-        return Ok(None);
-    }
-    let contract = contract_for_active_focus(app, workspace_id, principal)?;
-    command::ai_workspace_filesystem_policy(&contract).map(Some)
-}
-
 fn source_evidence_path(evidence: &scope::ScopeExpansionEvidence) -> Option<&str> {
     match evidence {
         scope::ScopeExpansionEvidence::DirectImport { source_path, .. }

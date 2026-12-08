@@ -35,7 +35,11 @@ fn modified_nanos(metadata: &fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-fn is_probably_binary_cached(path: &Path, metadata: &fs::Metadata) -> Result<bool, String> {
+fn is_probably_binary_cached(
+    workspace: &Workspace,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<bool, String> {
     let key = path.to_string_lossy().into_owned();
     let modified_nanos = modified_nanos(metadata);
     let cache = TEXT_CLASS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -48,7 +52,7 @@ fn is_probably_binary_cached(path: &Path, metadata: &fs::Metadata) -> Result<boo
         }
     }
 
-    let binary = is_probably_binary(path, metadata.len())?;
+    let binary = is_probably_binary(workspace, path, metadata.len())?;
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= MAX_TEXT_CLASS_CACHE_ENTRIES {
             cache.clear();
@@ -184,9 +188,96 @@ fn has_generated_component(root: &Path, path: &Path) -> bool {
     })
 }
 
+const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+
+fn read_ignore_file(root: &Path, path: &Path) -> Option<String> {
+    let before = fs::symlink_metadata(path).ok()?;
+    if before.file_type().is_symlink() || !before.is_file() || before.len() > MAX_IGNORE_FILE_BYTES
+    {
+        return None;
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_IGNORE_FILE_BYTES {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let canonical_root = root.canonicalize().ok()?;
+        let canonical_path = path.canonicalize().ok()?;
+        let relative = canonical_path.strip_prefix(&canonical_root).ok()?;
+        let named = fs::metadata(&canonical_path).ok()?;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || (named.file_index().is_some() && named.file_index() != opened.file_index())
+            || (named.volume_serial_number().is_some()
+                && named.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+            || crate::access::is_sensitive_path(relative)
+        {
+            return None;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        let opened_path = opened_path
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(PathBuf::from)
+            .unwrap_or(opened_path);
+        let root = root.canonicalize().ok()?;
+        let relative = opened_path.strip_prefix(root).ok()?;
+        if crate::access::is_sensitive_path(relative) {
+            return None;
+        }
+    }
+
+    let mut content = String::new();
+    (&mut file)
+        .take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    let after = file.metadata().ok()?;
+    if content.len() as u64 != opened.len()
+        || after.len() != opened.len()
+        || content.len() as u64 > MAX_IGNORE_FILE_BYTES
+    {
+        return None;
+    }
+    Some(content)
+}
+
 fn parse_ignore_file(root: &Path, directory: &Path, file_name: &str) -> Vec<IgnoreRule> {
     let path = directory.join(file_name);
-    let Ok(content) = fs::read_to_string(path) else {
+    let Some(content) = read_ignore_file(root, &path) else {
         return Vec::new();
     };
     let base = directory
@@ -385,14 +476,19 @@ pub(crate) fn should_include_entry(
     is_directory: bool,
 ) -> Result<bool, String> {
     let root = workspace_root(workspace)?;
-    if has_generated_component(&root, path) {
+    let relative = path.strip_prefix(&root).unwrap_or(path);
+    if crate::access::is_sensitive_path(relative) || has_generated_component(&root, path) {
         return Ok(false);
     }
     let rules = rules_for_directory(&root, parent);
     Ok(!ignored_by_rules(&rules, &root, path, is_directory))
 }
 
-pub(crate) fn is_probably_binary(path: &Path, size: u64) -> Result<bool, String> {
+pub(crate) fn is_probably_binary(
+    workspace: &Workspace,
+    path: &Path,
+    size: u64,
+) -> Result<bool, String> {
     if extension(path)
         .as_deref()
         .is_some_and(|ext| BINARY_EXTENSIONS.contains(&ext))
@@ -405,6 +501,7 @@ pub(crate) fn is_probably_binary(path: &Path, size: u64) -> Result<bool, String>
 
     let mut file =
         File::open(path).map_err(|error| format!("Could not inspect file content: {error}"))?;
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
     is_probably_binary_opened(path, size, &mut file)
 }
 
@@ -444,6 +541,7 @@ pub(crate) fn is_probably_binary_opened(
 }
 
 fn inspect_file(
+    workspace: &Workspace,
     path: &Path,
     relative: &str,
     metadata: &fs::Metadata,
@@ -452,12 +550,39 @@ fn inspect_file(
     stats.file_count += 1;
     stats.total_bytes = stats.total_bytes.saturating_add(metadata.len());
 
-    let large = metadata.len() > MAX_CLASSIFY_BYTES;
+    let mut file =
+        File::open(path).map_err(|error| format!("Could not inspect project file: {error}"))?;
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened project file: {error}"))?;
+    if !opened.is_file() || opened.len() != metadata.len() {
+        return Err("Project file changed while it was being indexed.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            return Err("Project file changed identity while it was being indexed.".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (metadata.file_index().is_some() && metadata.file_index() != opened.file_index())
+            || (metadata.volume_serial_number().is_some()
+                && metadata.volume_serial_number() != opened.volume_serial_number())
+        {
+            return Err("Project file changed identity while it was being indexed.".to_string());
+        }
+    }
+
+    let large = opened.len() > MAX_CLASSIFY_BYTES;
     let binary = if large {
         stats.large_file_count += 1;
         false
     } else {
-        is_probably_binary(path, metadata.len())?
+        is_probably_binary_opened(path, opened.len(), &mut file)?
     };
 
     if binary {
@@ -527,6 +652,9 @@ pub(crate) fn project_monitoring_metadata(
             }
 
             let relative = relative_string(&root, &path);
+            if crate::access::is_sensitive_path(Path::new(&relative)) {
+                continue;
+            }
             if resolve_workspace_path(workspace, &relative, AccessOperation::Read, true).is_err() {
                 continue;
             }
@@ -642,6 +770,10 @@ pub(crate) fn project_snapshot(
             }
 
             let relative = relative_string(&root, &path);
+            if crate::access::is_sensitive_path(Path::new(&relative)) {
+                stats.ignored_entry_count = stats.ignored_entry_count.saturating_add(1);
+                continue;
+            }
             if resolve_workspace_path(workspace, &relative, AccessOperation::Read, true).is_err() {
                 continue;
             }
@@ -670,7 +802,16 @@ pub(crate) fn project_snapshot(
                     rules: child_rules,
                 });
             } else if metadata.is_file() {
-                entries.push(inspect_file(&path, &relative, &metadata, &mut stats)?);
+                match inspect_file(workspace, &path, &relative, &metadata, &mut stats) {
+                    Ok(entry) => entries.push(entry),
+                    Err(error)
+                        if error.contains("unsafe hard-link aliases")
+                            || error.contains("protected credential or secret files") =>
+                    {
+                        stats.ignored_entry_count = stats.ignored_entry_count.saturating_add(1);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
 
@@ -755,7 +896,7 @@ pub(crate) fn smart_text_files_detailed(
         if metadata.len() > MAX_CLASSIFY_BYTES {
             return Ok(SmartTextFileScan::default());
         }
-        match is_probably_binary(&start, metadata.len()) {
+        match is_probably_binary(workspace, &start, metadata.len()) {
             Ok(false) => {
                 return Ok(SmartTextFileScan {
                     files: vec![start],
@@ -842,7 +983,7 @@ pub(crate) fn smart_text_files_detailed(
                     rules: child_rules,
                 });
             } else if metadata.is_file() && metadata.len() <= MAX_CLASSIFY_BYTES {
-                match is_probably_binary(&path, metadata.len()) {
+                match is_probably_binary(workspace, &path, metadata.len()) {
                     Ok(false) => {
                         scan.files.push(path);
                         if scan.files.len() >= max_files {
@@ -1033,7 +1174,7 @@ impl IncrementalTextWalker {
         if !metadata.is_file() || metadata.len() > max_file_bytes {
             return Ok(None);
         }
-        match is_probably_binary_cached(&path, &metadata) {
+        match is_probably_binary_cached(workspace, &path, &metadata) {
             Ok(false) => Ok(Some(IncrementalTextFile {
                 path,
                 relative_path: relative,
@@ -1102,8 +1243,8 @@ mod tests {
     };
 
     use super::{
-        glob_matches, project_file_metadata, project_snapshot, skippable_search_io,
-        smart_text_files_detailed,
+        glob_matches, is_probably_binary, project_file_metadata, project_snapshot,
+        skippable_search_io, smart_text_files_detailed,
     };
     use crate::models::{CommandPolicy, Workspace, WorkspaceAccessMode, WorkspaceChangePolicy};
 
@@ -1141,6 +1282,79 @@ mod tests {
         assert!(glob_matches("**/*.rs", "src/main.rs"));
         assert!(glob_matches("*.log", "server.log"));
         assert!(!glob_matches("*.log", "logs/server.log"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn binary_classification_rejects_opened_sensitive_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let (root, workspace) = temp_workspace();
+        let secret = root.join(".env");
+        fs::write(&secret, "TOKEN=private-value").unwrap();
+        let alias = root.join("src/alias.ts");
+        symlink(&secret, &alias).unwrap();
+
+        assert!(is_probably_binary(&workspace, &alias, 19).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_rejects_sensitive_hardlinks_even_for_binary_and_large_files() {
+        let (root, workspace) = temp_workspace();
+        let secret = root.join(".env");
+        fs::write(&secret, b"TOKEN=private").unwrap();
+
+        fs::remove_file(root.join("image.png")).unwrap();
+        fs::hard_link(&secret, root.join("image.png")).unwrap();
+        let binary_snapshot = project_snapshot(&workspace, 500).unwrap();
+        assert!(!binary_snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.path == "image.png"));
+
+        fs::remove_file(root.join("image.png")).unwrap();
+        let large_secret = root.join(".env.large");
+        fs::write(&large_secret, vec![b'x'; 2 * 1_048_576 + 1]).unwrap();
+        fs::hard_link(&large_secret, root.join("src/large.dat")).unwrap();
+        let large_snapshot = project_snapshot(&workspace, 500).unwrap();
+        assert!(!large_snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.path == "src/large.dat"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ignore_rules_never_read_sensitive_symlink_or_hardlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let (root, workspace) = temp_workspace();
+        let ignore = root.join(".gitignore");
+        let secret = root.join(".env");
+        fs::write(&secret, "src/main.ts\n").unwrap();
+
+        fs::remove_file(&ignore).unwrap();
+        symlink(&secret, &ignore).unwrap();
+        let symlink_snapshot = project_snapshot(&workspace, 500).unwrap();
+        assert!(symlink_snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.path == "src/main.ts"));
+
+        fs::remove_file(&ignore).unwrap();
+        fs::hard_link(&secret, &ignore).unwrap();
+        let hardlink_snapshot = project_snapshot(&workspace, 500).unwrap();
+        assert!(hardlink_snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.path == "src/main.ts"));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

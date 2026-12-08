@@ -19,9 +19,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{path::BaseDirectory, AppHandle, Manager};
 
-use crate::semantic::{
-    self, SemanticBounds, SemanticFindQuery, SemanticNode, SemanticNodeDraft, SemanticRefTarget,
-    SemanticSnapshot, SemanticSnapshotInput, SemanticSurface,
+use crate::{
+    access::{resolve_workspace_path, AccessOperation},
+    models::Workspace,
+    semantic::{
+        self, SemanticBounds, SemanticFindQuery, SemanticNode, SemanticNodeDraft,
+        SemanticRefTarget, SemanticSnapshot, SemanticSnapshotInput, SemanticSurface,
+    },
 };
 
 #[cfg(unix)]
@@ -6598,6 +6602,98 @@ impl PhoneRuntimeState {
             dispatched: true,
             device_accepted: true,
             verified: false,
+        })
+    }
+
+    pub(crate) fn preflight_apk_install(
+        &self,
+        app: &AppHandle,
+        device_id: &str,
+    ) -> Result<(), String> {
+        require_capability(app, device_id, PhoneCapability::AppInstall)?;
+        let target = self.target_for_action(device_id)?;
+        let output = run_bounded(
+            &target.adb,
+            &["-s", &target.serial, "get-state"],
+            Duration::from_secs(8),
+        )?;
+        let state = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() && state.trim() == "device" {
+            return Ok(());
+        }
+        Err(android_failure_reason(
+            &output,
+            "The selected Android phone is not online and ready for APK installation.",
+        ))
+    }
+
+    pub(crate) fn install_apk_from_workspace(
+        &self,
+        app: &AppHandle,
+        device_id: &str,
+        workspace: &Workspace,
+        relative_path: &str,
+        package_name: Option<&str>,
+    ) -> Result<PhonePackageMutationReceipt, String> {
+        require_capability(app, device_id, PhoneCapability::AppInstall)?;
+        let apk_path =
+            resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?;
+        let metadata = fs::symlink_metadata(&apk_path)
+            .map_err(|error| format!("Could not inspect the Android APK: {error}"))?;
+        if !metadata.file_type().is_file()
+            || !apk_path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("apk"))
+        {
+            return Err(
+                "Android installation requires a regular .apk file inside the approved project."
+                    .to_string(),
+            );
+        }
+        if metadata.len() == 0 || metadata.len() > 1024 * 1024 * 1024 {
+            return Err("The Android APK is empty or exceeds the 1 GiB install limit.".to_string());
+        }
+        let package_name = package_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if package_name.is_some_and(|value| !valid_android_package_name(value)) {
+            return Err("INVALID_ARGUMENT: Android package name is invalid.".to_string());
+        }
+        let target = self.target_for_action(device_id)?;
+        let apk = apk_path.to_str().ok_or_else(|| {
+            "The Android APK path is not valid UTF-8 on this computer.".to_string()
+        })?;
+        let output = run_bounded(
+            &target.adb,
+            &["-s", &target.serial, "install", "-r", apk],
+            Duration::from_secs(180),
+        )?;
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout)
+                .to_ascii_lowercase()
+                .contains("success")
+        {
+            return Err(android_failure_reason(
+                &output,
+                "Android app installation did not complete successfully",
+            ));
+        }
+        let verified = if let Some(package_name) = package_name {
+            if !Self::package_exists_on_target(&target, package_name)? {
+                return Err(format!(
+                    "POSTCONDITION_FAILED: Android reported install success, but package {package_name} is not installed."
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        Ok(PhonePackageMutationReceipt {
+            package_name: package_name.map(str::to_string),
+            source_path: Some(relative_path.to_string()),
+            dispatched: true,
+            device_accepted: true,
+            verified,
         })
     }
 

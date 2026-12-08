@@ -18,7 +18,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use rmcp::{
     handler::server::wrapper::Parameters,
     handler::server::ServerHandler,
-    model::ServerInfo,
+    model::ServerConfig,
     tool, tool_router,
     transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -296,8 +296,8 @@ impl RemoteMock {
 }
 #[rmcp::tool_handler]
 impl ServerHandler for RemoteMock {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::default()
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::default()
     }
 }
 fn fixture(path: &std::path::Path, id: &str) -> Workspace {

@@ -44,7 +44,6 @@ pub(crate) use model::{
     MissionSnapshot, MissionStatus, MissionSummary, MAX_SUMMARY_CHARS,
 };
 pub(crate) use task_workspace::{
-    read_bound_task_file as read_mission_task_file,
     stage_bound_create as stage_mission_task_create,
     stage_bound_delete as stage_mission_task_delete, stage_bound_patch as stage_mission_task_patch,
     stage_bound_rename as stage_mission_task_rename, stage_bound_write as stage_mission_task_write,
@@ -52,9 +51,10 @@ pub(crate) use task_workspace::{
 pub(crate) use tasks::{MissionTask, MissionTaskProposal, MissionTaskStatus};
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex, OnceLock, Weak,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -66,7 +66,22 @@ use store::MissionStore;
 
 const MISSION_UPDATED_EVENT: &str = "repotunnel://agent-mission-updated";
 static MISSION_ID_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static SNAPSHOT_MUTATION_LOCK: Mutex<()> = Mutex::new(());
+static SNAPSHOT_MUTATION_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn snapshot_mutation_lock(mission_id: &MissionId) -> Result<Arc<Mutex<()>>, String> {
+    let registry = SNAPSHOT_MUTATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = registry
+        .lock()
+        .map_err(|_| "Agent Mission lock registry is poisoned.".to_string())?;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(mission_id.as_str()).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(mission_id.as_str().to_string(), Arc::downgrade(&lock));
+    Ok(lock)
+}
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -124,6 +139,49 @@ pub(crate) fn snapshot(app: &AppHandle, mission_id: &str) -> Result<MissionSnaps
     MissionStore::from_app(app)?
         .load(&id)?
         .ok_or_else(|| "Agent Mission was not found.".to_string())
+}
+
+pub(crate) fn refresh_agent_mission(
+    app: &AppHandle,
+    mission_id: &str,
+) -> Result<MissionSnapshot, String> {
+    let id = MissionId::parse(mission_id)?;
+    let current = snapshot(app, id.as_str())?;
+    if current.mission().archived() {
+        return Ok(current);
+    }
+
+    let now = now_millis();
+    let lease_expired = current.agents().iter().any(|agent| {
+        !agent.binding.revoked
+            && (agent
+                .binding
+                .assignment
+                .as_ref()
+                .is_some_and(|assignment| assignment.lease_expires_at <= now)
+                || (agent.binding.lease_expires_at <= now
+                    && !matches!(
+                        agent.status,
+                        model::MissionAgentStatus::Offline | model::MissionAgentStatus::Retired
+                    )))
+    });
+    if !lease_expired {
+        return Ok(current);
+    }
+
+    if matches!(
+        current.mission().status(),
+        MissionStatus::Running | MissionStatus::Replanning
+    ) {
+        scheduler::drive_once(app, id.as_str())?;
+    } else {
+        mutate_snapshot(app, &id, |snapshot| {
+            tasks::expire_task_assignments_snapshot(snapshot, now);
+            Ok(())
+        })?;
+    }
+
+    snapshot(app, id.as_str())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -229,7 +287,8 @@ pub(crate) fn restore_archived_agent_mission(
     mission_id: &str,
 ) -> Result<MissionSnapshot, String> {
     let id = MissionId::parse(mission_id)?;
-    let _guard = SNAPSHOT_MUTATION_LOCK
+    let lock = snapshot_mutation_lock(&id)?;
+    let _guard = lock
         .lock()
         .map_err(|_| "Agent Mission mutation lock is poisoned.".to_string())?;
     let store = MissionStore::from_app(app)?;
@@ -239,16 +298,17 @@ pub(crate) fn restore_archived_agent_mission(
     if !current.mission().archived() {
         return Err("Mission is not archived.".to_string());
     }
+    let expected_workspace_id = current.mission().workspace_id().to_string();
     current.mission_mut().set_archived(false, now_millis());
-    current.validate()?;
-    store.save(&current)?;
+    store.save_mutated(&current, &id, &expected_workspace_id)?;
     let _ = app.emit(MISSION_UPDATED_EVENT, id.as_str().to_string());
     Ok(current)
 }
 
 pub(crate) fn delete_agent_mission(app: &AppHandle, mission_id: &str) -> Result<(), String> {
     let id = MissionId::parse(mission_id)?;
-    let _guard = SNAPSHOT_MUTATION_LOCK
+    let lock = snapshot_mutation_lock(&id)?;
+    let _guard = lock
         .lock()
         .map_err(|_| "Agent Mission mutation lock is poisoned.".to_string())?;
     let store = MissionStore::from_app(app)?;
@@ -357,15 +417,28 @@ pub(crate) fn worker_context_packet(
     mission_id: &str,
     principal_keys: &[String],
 ) -> Result<MissionContextPacket, String> {
-    let current = snapshot(app, mission_id)?;
-    let agent_id = agents::agent_id_for_principal_snapshot(&current, principal_keys)?;
-    let assignment_id = current
-        .agents()
-        .iter()
-        .find(|agent| agent.id == agent_id)
-        .and_then(|agent| agent.binding.assignment.as_ref())
-        .map(|assignment| assignment.id.clone());
-    context::build_context_packet(app, mission_id, &agent_id, assignment_id.as_deref())
+    let mission_id = MissionId::parse(mission_id)?;
+    mutate_snapshot(app, &mission_id, |snapshot| {
+        let agent_id = agents::agent_id_for_principal_snapshot(snapshot, principal_keys)?;
+        let assignment_id = snapshot
+            .agents()
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .and_then(|agent| agent.binding.assignment.as_ref())
+            .map(|assignment| assignment.id.clone());
+        let packet = context::build_context_packet_from_snapshot(
+            app,
+            snapshot,
+            &agent_id,
+            assignment_id.as_deref(),
+        )?;
+        context::acknowledge_authority_revision_snapshot(
+            snapshot,
+            &agent_id,
+            packet.authority_revision,
+        )?;
+        Ok(packet)
+    })
 }
 
 pub(crate) fn worker_events_since(
@@ -377,17 +450,24 @@ pub(crate) fn worker_events_since(
     events::events_since(app, mission_id, after_seq, limit)
 }
 
+pub(crate) fn worker_status_view_from_snapshot(
+    snapshot: &MissionSnapshot,
+    principal_keys: &[String],
+) -> Result<MissionWorkerStatusView, String> {
+    let agent_id = agents::agent_id_for_principal_snapshot(snapshot, principal_keys).ok();
+    Ok(deliberation::worker_status_view_snapshot(
+        snapshot,
+        agent_id.as_deref(),
+    ))
+}
+
 pub(crate) fn worker_status_view(
     app: &AppHandle,
     mission_id: &str,
     principal_keys: &[String],
 ) -> Result<MissionWorkerStatusView, String> {
     let current = snapshot(app, mission_id)?;
-    let agent_id = agents::agent_id_for_principal_snapshot(&current, principal_keys).ok();
-    Ok(deliberation::worker_status_view_snapshot(
-        &current,
-        agent_id.as_deref(),
-    ))
+    worker_status_view_from_snapshot(&current, principal_keys)
 }
 
 pub(crate) fn worker_propose_decision(
@@ -1072,7 +1152,8 @@ pub(super) fn mutate_snapshot<T>(
     mission_id: &MissionId,
     mutate: impl FnOnce(&mut MissionSnapshot) -> Result<T, String>,
 ) -> Result<T, String> {
-    let _guard = SNAPSHOT_MUTATION_LOCK
+    let lock = snapshot_mutation_lock(mission_id)?;
+    let _guard = lock
         .lock()
         .map_err(|_| "Agent Mission mutation lock is poisoned.".to_string())?;
     let store = MissionStore::from_app(app)?;
@@ -1082,9 +1163,28 @@ pub(super) fn mutate_snapshot<T>(
     if snapshot.mission().archived() {
         return Err("This Mission is archived. Restore it locally before continuing.".to_string());
     }
+    let expected_workspace_id = snapshot.mission().workspace_id().to_string();
     let result = mutate(&mut snapshot)?;
-    snapshot.validate()?;
-    store.save(&snapshot)?;
+    store.save_mutated(&snapshot, mission_id, &expected_workspace_id)?;
     let _ = app.emit(MISSION_UPDATED_EVENT, mission_id.as_str().to_string());
     Ok(result)
+}
+
+#[cfg(test)]
+mod mutation_lock_tests {
+    use super::{snapshot_mutation_lock, MissionId};
+    use std::sync::Arc;
+
+    #[test]
+    fn mission_locks_are_shared_within_a_mission_and_independent_between_missions() {
+        let first_id = MissionId::parse("mission-lock-first").expect("first mission ID");
+        let second_id = MissionId::parse("mission-lock-second").expect("second mission ID");
+
+        let first = snapshot_mutation_lock(&first_id).expect("first lock");
+        let first_again = snapshot_mutation_lock(&first_id).expect("shared first lock");
+        let second = snapshot_mutation_lock(&second_id).expect("second lock");
+
+        assert!(Arc::ptr_eq(&first, &first_again));
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
 }

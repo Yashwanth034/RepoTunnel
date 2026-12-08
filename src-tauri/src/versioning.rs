@@ -344,6 +344,109 @@ fn ensure_snapshot_budget(
     Ok(())
 }
 
+fn copy_live_file(
+    workspace: &Workspace,
+    source: &Path,
+    destination: &Path,
+    relative: &str,
+) -> Result<(), String> {
+    let before = fs::symlink_metadata(source)
+        .map_err(|error| format!("Could not inspect {relative} for version history: {error}"))?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err(format!(
+            "RepoTunnel cannot version {relative} because it is not a regular file."
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut input = options.open(source).map_err(|error| {
+        format!("Could not safely open {relative} for version history: {error}")
+    })?;
+    let opened = input
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened {relative}: {error}"))?;
+    if !opened.is_file() || opened.len() != before.len() {
+        return Err(format!(
+            "RepoTunnel cannot version {relative} because it changed while opening."
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Err(format!(
+                "RepoTunnel cannot version {relative} because it has unsafe hard-link aliases."
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err(format!(
+                "RepoTunnel cannot version {relative} because it changed identity or is a reparse point."
+            ));
+        }
+    }
+    crate::access::ensure_opened_file_authorized(workspace, &input)?;
+
+    let mut destination_options = fs::OpenOptions::new();
+    destination_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        destination_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let result = (|| -> Result<(), String> {
+        let mut output = destination_options.open(destination).map_err(|error| {
+            format!("Could not create version snapshot for {relative}: {error}")
+        })?;
+        let copied = std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("Could not save {relative} in version history: {error}"))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("Could not flush version snapshot for {relative}: {error}"))?;
+
+        let after = input.metadata().map_err(|error| {
+            format!("Could not recheck opened {relative} after versioning: {error}")
+        })?;
+        if copied != opened.len()
+            || after.len() != opened.len()
+            || after.modified().ok() != opened.modified().ok()
+        {
+            return Err(format!(
+                "RepoTunnel cannot version {relative} because it changed while being copied."
+            ));
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
 fn capture_live_entry(
     workspace: &Workspace,
     path: &Path,
@@ -366,8 +469,7 @@ fn capture_live_entry(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not prepare version snapshot folders: {error}"))?;
         }
-        fs::copy(path, &destination)
-            .map_err(|error| format!("Could not save {relative} in version history: {error}"))?;
+        copy_live_file(workspace, path, &destination, relative)?;
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -821,8 +923,7 @@ fn restore_scoped_snapshot(
                 format!("Could not prepare {path} for version restore: {error}")
             })?;
         }
-        fs::copy(&source, &destination)
-            .map_err(|error| format!("Could not restore {path}: {error}"))?;
+        crate::access::replace_workspace_file_from_snapshot(workspace, &source, &destination)?;
         restored_files = restored_files.saturating_add(1);
     }
 
@@ -928,8 +1029,7 @@ fn restore_legacy_snapshot(
                 format!("Could not prepare {path} for version restore: {error}")
             })?;
         }
-        fs::copy(&source, &destination)
-            .map_err(|error| format!("Could not restore {path}: {error}"))?;
+        crate::access::replace_workspace_file_from_snapshot(workspace, &source, &destination)?;
         restored_files += 1;
     }
 
@@ -1496,6 +1596,7 @@ pub(crate) fn restore_version(
 mod tests {
     use std::{
         cell::{Cell, RefCell},
+        collections::BTreeSet,
         fs::{self, File},
         path::{Path, PathBuf},
         time::{SystemTime, UNIX_EPOCH},
@@ -1554,6 +1655,48 @@ mod tests {
             command_policy: CommandPolicy::Automatic,
         };
         (root, workspace)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn version_snapshot_capture_rejects_sensitive_hardlink_aliases() {
+        let (root, workspace) = temp_workspace("hardlink-source");
+        let secret = root.join(".env");
+        fs::write(&secret, "TOKEN=private").unwrap();
+        let alias = root.join("src/alias.ts");
+        fs::hard_link(&secret, &alias).unwrap();
+
+        let snapshot_root = tempfile::tempdir().unwrap();
+        let files_root = snapshot_root.path().join("files");
+        fs::create_dir_all(&files_root).unwrap();
+        let mut directories = BTreeSet::new();
+        let mut budget = SnapshotBudget::default();
+
+        assert!(capture_live_root(
+            &workspace,
+            "src/alias.ts",
+            &files_root,
+            &mut directories,
+            &mut budget,
+        )
+        .is_err());
+        assert!(!files_root.join("src/alias.ts").exists());
+
+        fs::remove_file(&alias).unwrap();
+        let ordinary = root.join("src/ordinary.ts");
+        fs::write(&ordinary, "export const safe = true;").unwrap();
+        capture_live_root(
+            &workspace,
+            "src/ordinary.ts",
+            &files_root,
+            &mut directories,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(files_root.join("src/ordinary.ts")).unwrap(),
+            b"export const safe = true;"
+        );
     }
 
     fn write_scoped_test_snapshot(snapshot_root: &Path, workspace: &Workspace, path: &str) {

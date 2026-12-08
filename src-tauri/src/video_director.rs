@@ -1126,9 +1126,12 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     write_atomic(path, &bytes)
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> Result<T, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("Could not read {label}: {error}"))?;
+fn load_json<T: for<'de> Deserialize<'de>>(
+    root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<T, String> {
+    let (text, _) = video_production::read_project_file_text(root, path, 8 * 1024 * 1024, label)?;
     serde_json::from_str(&text).map_err(|error| format!("{label} is invalid: {error}"))
 }
 
@@ -1175,6 +1178,7 @@ fn build_render_queue(
     project: &VideoProductionProject,
     plan: &StoryDirectorPlan,
 ) -> Result<StoryRenderQueue, String> {
+    let root = video_production::project_root(workspace, project, AccessOperation::Read)?;
     let cache_path = director_path(
         workspace,
         project,
@@ -1183,7 +1187,7 @@ fn build_render_queue(
         false,
     )?;
     let previous = if cache_path.is_file() {
-        load_json::<StoryRenderQueue>(&cache_path, "story render cache").ok()
+        load_json::<StoryRenderQueue>(&root, &cache_path, "story render cache").ok()
     } else {
         None
     };
@@ -1499,6 +1503,7 @@ pub(crate) fn get_plan(
     if project.production_mode != "story" {
         return Err("This Video Project uses the tutorial pipeline, not story mode.".to_string());
     }
+    let root = video_production::project_root(workspace, &project, AccessOperation::Read)?;
     let path = director_path(
         workspace,
         &project,
@@ -1506,7 +1511,7 @@ pub(crate) fn get_plan(
         AccessOperation::Read,
         true,
     )?;
-    load_json(&path, "story director plan")
+    load_json(&root, &path, "story director plan")
 }
 
 pub(crate) fn get_animatic_plan(
@@ -1514,6 +1519,7 @@ pub(crate) fn get_animatic_plan(
     project_id: &str,
 ) -> Result<StoryAnimaticPlan, String> {
     let project = video_production::get_project(workspace, project_id)?;
+    let root = video_production::project_root(workspace, &project, AccessOperation::Read)?;
     let path = director_path(
         workspace,
         &project,
@@ -1521,7 +1527,7 @@ pub(crate) fn get_animatic_plan(
         AccessOperation::Read,
         true,
     )?;
-    load_json(&path, "story animatic plan")
+    load_json(&root, &path, "story animatic plan")
 }
 
 pub(crate) fn get_render_queue(
@@ -1532,8 +1538,9 @@ pub(crate) fn get_render_queue(
     if project.production_mode != "story" {
         return Err("This Video Project uses the tutorial pipeline, not story mode.".to_string());
     }
+    let root = video_production::project_root(workspace, &project, AccessOperation::Read)?;
     let path = director_path(workspace, &project, CACHE_FILE, AccessOperation::Read, true)?;
-    load_json(&path, "story render cache")
+    load_json(&root, &path, "story render cache")
 }
 
 pub(crate) fn record_shot_render(
@@ -1695,6 +1702,7 @@ pub(crate) fn get_narrative_qa(
     project_id: &str,
 ) -> Result<NarrativeQaReport, String> {
     let project = video_production::get_project(workspace, project_id)?;
+    let root = video_production::project_root(workspace, &project, AccessOperation::Read)?;
     let path = director_path(
         workspace,
         &project,
@@ -1702,7 +1710,7 @@ pub(crate) fn get_narrative_qa(
         AccessOperation::Read,
         true,
     )?;
-    load_json(&path, "story narrative QA report")
+    load_json(&root, &path, "story narrative QA report")
 }
 
 pub(crate) fn resolve_voice_cast(

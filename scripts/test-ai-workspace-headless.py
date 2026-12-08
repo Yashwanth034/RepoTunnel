@@ -307,11 +307,15 @@ def exercise_real_gui_lifecycle(servers, parent, private):
         )
 
     def wait_for_window(process, want_window):
-        deadline = time.monotonic() + 12
+        # A cold GitHub runner can take longer than a warm developer machine
+        # to start GTK/WebKit processes. Keep exact PID ownership checks and
+        # fail closed if the isolated window never actually appears.
+        deadline = time.monotonic() + 35
         last = None
         while time.monotonic() < deadline:
             if want_window:
                 require(process.poll() is None, "isolated GUI process exited before opening a window")
+                require(wm.poll() is None, "isolated window manager exited during GUI startup")
             reply = accepted(child_display, {
                 "operation": "inspect", "allowedPids": [process.pid],
             })
@@ -322,7 +326,7 @@ def exercise_real_gui_lifecycle(servers, parent, private):
             time.sleep(0.1)
         raise AssertionError(
             f"native GUI window state never became {want_window} for PID "
-            f"{process.pid}: {last}"
+            f"{process.pid} (child_status={process.poll()}, wm_status={wm.poll()}): {last}"
         )
 
     first = launch("RepoTunnel Isolated A")

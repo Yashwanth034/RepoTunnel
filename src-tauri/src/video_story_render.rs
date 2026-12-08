@@ -185,9 +185,14 @@ fn load_job(
     {
         return Err("Story render job ID is invalid.".to_string());
     }
+    let root = video_production::project_root(workspace, project, AccessOperation::Read)?;
     let path = job_path(workspace, project, job_id, AccessOperation::Read, true)?;
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("Could not read story render job: {error}"))?;
+    let (text, _) = video_production::read_project_file_text(
+        &root,
+        &path,
+        8 * 1024 * 1024,
+        "Story render job",
+    )?;
     serde_json::from_str(&text)
         .map_err(|error| format!("Story render job state is invalid: {error}"))
 }

@@ -79,11 +79,116 @@ fn write_manifest(root: &Path, summary: &CheckpointSummary) -> Result<(), String
         .map_err(|error| format!("Could not save checkpoint metadata: {error}"))
 }
 
-fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
+fn open_workspace_file(workspace: &Workspace, path: &Path) -> Result<fs::File, String> {
+    let before = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect workspace file: {error}"))?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err("Checkpoint source must be a regular file.".to_string());
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| format!("Could not safely open checkpoint source: {error}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened checkpoint source: {error}"))?;
+    if !opened.is_file() || opened.len() != before.len() {
+        return Err("Checkpoint source changed while it was being opened.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Err("Checkpoint source changed identity or has unsafe hard links.".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err("Checkpoint source changed identity or is a reparse point.".to_string());
+        }
+    }
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
+    Ok(file)
+}
+
+fn copy_workspace_file(
+    workspace: &Workspace,
+    source: &Path,
+    destination: &Path,
+) -> Result<u64, String> {
+    let mut input = open_workspace_file(workspace, source)?;
+    let initial = input
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened checkpoint source: {error}"))?;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let result = (|| -> Result<u64, String> {
+        let mut output = options
+            .open(destination)
+            .map_err(|error| format!("Could not create checkpoint file: {error}"))?;
+        let copied = std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("Could not copy checkpoint source: {error}"))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("Could not flush checkpoint file: {error}"))?;
+
+        let after = input
+            .metadata()
+            .map_err(|error| format!("Could not recheck checkpoint source: {error}"))?;
+        if copied != initial.len()
+            || after.len() != initial.len()
+            || after.modified().ok() != initial.modified().ok()
+        {
+            return Err("Checkpoint source changed while it was being copied.".to_string());
+        }
+        Ok(copied)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+fn files_equal(workspace: &Workspace, left: &Path, right: &Path) -> Result<bool, String> {
     let left_meta = fs::metadata(left)
         .map_err(|error| format!("Could not inspect checkpoint file before restore: {error}"))?;
-    let right_meta = fs::metadata(right)
-        .map_err(|error| format!("Could not inspect current file before restore: {error}"))?;
+    let right_file = match open_workspace_file(workspace, right) {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    let right_meta = right_file.metadata().map_err(|error| {
+        format!("Could not inspect opened current file before restore: {error}")
+    })?;
     if left_meta.len() != right_meta.len() {
         return Ok(false);
     }
@@ -92,10 +197,7 @@ fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
         fs::File::open(left)
             .map_err(|error| format!("Could not read checkpoint file before restore: {error}"))?,
     );
-    let mut right_reader = BufReader::new(
-        fs::File::open(right)
-            .map_err(|error| format!("Could not read current file before restore: {error}"))?,
-    );
+    let mut right_reader = BufReader::new(right_file);
     let mut left_buffer = [0u8; 64 * 1024];
     let mut right_buffer = [0u8; 64 * 1024];
     loop {
@@ -204,7 +306,7 @@ pub(crate) fn create_named_checkpoint(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not prepare checkpoint folders: {error}"))?;
         }
-        let bytes = fs::copy(&source, &destination)
+        let bytes = copy_workspace_file(workspace, &source, &destination)
             .map_err(|error| format!("Could not save {} in the checkpoint: {error}", entry.path))?;
         copied_files += 1;
         copied_bytes = copied_bytes.saturating_add(bytes);
@@ -308,8 +410,11 @@ pub(crate) fn compare_checkpoint(
     for path in current_paths.intersection(&checkpoint_paths) {
         let current = resolve_workspace_path(workspace, path, AccessOperation::Read, true)?;
         let saved = root.join("files").join(path);
-        let current_bytes =
-            fs::read(&current).map_err(|error| format!("Could not compare {path}: {error}"))?;
+        let mut current_file = open_workspace_file(workspace, &current)?;
+        let mut current_bytes = Vec::new();
+        current_file
+            .read_to_end(&mut current_bytes)
+            .map_err(|error| format!("Could not compare {path}: {error}"))?;
         let saved_bytes = fs::read(&saved)
             .map_err(|error| format!("Could not read saved checkpoint file {path}: {error}"))?;
         if current_bytes != saved_bytes {
@@ -390,7 +495,7 @@ pub(crate) fn restore_checkpoint(
                     "Restore refused because {path} is a symbolic link."
                 ));
             }
-            if metadata.is_file() && files_equal(&source, &destination)? {
+            if metadata.is_file() && files_equal(workspace, &source, &destination)? {
                 // Do not rewrite identical files. Besides being faster, this preserves their
                 // modification timestamps and prevents false monitoring "modified" events.
                 continue;
@@ -405,8 +510,7 @@ pub(crate) fn restore_checkpoint(
             fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not prepare {path} for restore: {error}"))?;
         }
-        fs::copy(&source, &destination)
-            .map_err(|error| format!("Could not restore {path}: {error}"))?;
+        crate::access::replace_workspace_file_from_snapshot(workspace, &source, &destination)?;
         restored_files += 1;
     }
 
@@ -523,4 +627,53 @@ pub(crate) fn clear_checkpoints(
         }
     }
     Ok(removed_count)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::copy_workspace_file;
+    use crate::models::{CommandPolicy, Workspace, WorkspaceAccessMode, WorkspaceChangePolicy};
+    use std::fs;
+
+    #[test]
+    fn checkpoint_copy_rejects_sensitive_hardlinks_and_outside_files() {
+        let root = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            id: "checkpoint-test".to_string(),
+            name: "Checkpoint test".to_string(),
+            path: root.path().to_string_lossy().into_owned(),
+            added_at: 0,
+            access_mode: WorkspaceAccessMode::ReadWrite,
+            change_policy: WorkspaceChangePolicy::Automatic,
+            command_policy: CommandPolicy::Automatic,
+        };
+
+        let ordinary = root.path().join("ordinary.txt");
+        fs::write(&ordinary, b"ordinary").unwrap();
+        let destination = output.path().join("ordinary.txt");
+        assert_eq!(
+            copy_workspace_file(&workspace, &ordinary, &destination).unwrap(),
+            8
+        );
+        assert_eq!(fs::read(destination).unwrap(), b"ordinary");
+
+        let secret = root.path().join(".env");
+        fs::write(&secret, b"TOKEN=private").unwrap();
+        let hardlink = root.path().join("alias.txt");
+        fs::hard_link(&secret, &hardlink).unwrap();
+        let rejected_destination = output.path().join("secret-copy.txt");
+        assert!(copy_workspace_file(&workspace, &hardlink, &rejected_destination).is_err());
+        assert!(!rejected_destination.exists());
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_source = outside.path().join("outside.txt");
+        fs::write(&outside_source, b"outside").unwrap();
+        assert!(copy_workspace_file(
+            &workspace,
+            &outside_source,
+            &output.path().join("outside-copy.txt")
+        )
+        .is_err());
+    }
 }

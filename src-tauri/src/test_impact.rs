@@ -3,7 +3,7 @@
 //! grants permission to skip a release gate or claim Completion Proof.
 use crate::{access::canonical_workspace_root, git, models::Workspace};
 use serde::Serialize;
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, io::Read, path::Path};
 
 const MAX_CHANGED_PATHS: usize = 256;
 const MAX_TARGETED_COMMANDS: usize = 8;
@@ -86,18 +86,90 @@ fn critical_rust_path(path: &str) -> bool {
     })
 }
 fn read_small_project_text(root: &Path, path: &Path, max_bytes: u64) -> Option<String> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > max_bytes {
+    let before = fs::symlink_metadata(path).ok()?;
+    if before.file_type().is_symlink() || !before.is_file() || before.len() > max_bytes {
         return None;
     }
-    // Never follow a linked source/manifest beyond the approved project root.
-    // Use the resolved path for reading, not the potentially retargetable leaf.
     let root = root.canonicalize().ok()?;
     let resolved = path.canonicalize().ok()?;
-    if !resolved.starts_with(&root) {
+    let relative = resolved.strip_prefix(&root).ok()?;
+    if crate::access::is_sensitive_path(relative) {
         return None;
     }
-    fs::read_to_string(resolved).ok()
+    let expected_metadata = fs::metadata(&resolved).ok()?;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > max_bytes {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev()
+            || before.ino() != opened.ino()
+            || expected_metadata.dev() != opened.dev()
+            || expected_metadata.ino() != opened.ino()
+            || opened.nlink() != 1
+        {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return None;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        let opened_path = opened_path
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(opened_path);
+        let relative = opened_path.strip_prefix(&root).ok()?;
+        if crate::access::is_sensitive_path(relative) {
+            return None;
+        }
+    }
+
+    let mut contents = String::new();
+    (&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut contents)
+        .ok()?;
+    let after = file.metadata().ok()?;
+    if contents.len() as u64 != opened.len()
+        || after.len() != opened.len()
+        || after.modified().ok() != opened.modified().ok()
+        || contents.len() as u64 > max_bytes
+    {
+        return None;
+    }
+    Some(contents)
 }
 fn rust_module_registered(root: &Path, module: &str) -> bool {
     let parts = module.split("::").collect::<Vec<_>>();
@@ -439,6 +511,37 @@ pub(crate) fn recommend(workspace: &Workspace) -> Result<TestImpactPlan, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_project_text_reader_rejects_sensitive_aliases_and_outside_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("src.rs");
+        fs::write(&source, "fn ordinary() {}").unwrap();
+        assert_eq!(
+            read_small_project_text(root.path(), &source, 1024).as_deref(),
+            Some("fn ordinary() {}")
+        );
+
+        let secret = root.path().join(".env");
+        fs::write(&secret, "src/main.rs\\n").unwrap();
+
+        let alias = root.path().join("alias.rs");
+        symlink(&secret, &alias).unwrap();
+        assert!(read_small_project_text(root.path(), &alias, 1024).is_none());
+
+        let hardlink = root.path().join("hardlink.rs");
+        fs::hard_link(&secret, &hardlink).unwrap();
+        assert!(read_small_project_text(root.path(), &hardlink, 1024).is_none());
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_source = outside.path().join("source.rs");
+        fs::write(&outside_source, "fn outside() {}").unwrap();
+        assert!(read_small_project_text(root.path(), &outside_source, 1024).is_none());
+    }
+
     fn fixture(paths: &[&str]) -> TestImpactPlan {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);

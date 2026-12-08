@@ -476,6 +476,18 @@ fn search_directories() -> Vec<PathBuf> {
         for path in ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] {
             directories.insert(PathBuf::from(path));
         }
+        for variable in ["JAVA_HOME", "JDK_HOME", "STUDIO_JDK", "ANDROID_STUDIO_JDK"] {
+            if let Some(home) = env::var_os(variable).filter(|value| !value.is_empty()) {
+                directories.insert(PathBuf::from(home).join("bin"));
+            }
+        }
+        for path in [
+            "/opt/android-studio/jbr/bin",
+            "/usr/lib/android-studio/jbr/bin",
+            "/usr/local/android-studio/jbr/bin",
+        ] {
+            directories.insert(PathBuf::from(path));
+        }
         if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
             directories.insert(home.join(".local/bin"));
             directories.insert(home.join(".cargo/bin"));
@@ -708,9 +720,32 @@ mod tests {
             .map(|tool| tool.id)
             .collect::<BTreeSet<_>>();
         for required in [
-            "git", "python3", "cargo", "node", "ffmpeg", "blender", "godot",
+            "git", "python3", "cargo", "node", "ffmpeg", "blender", "godot", "javac",
         ] {
             assert!(ids.contains(required));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_search_paths_include_bundled_android_studio_jdks_when_present() {
+        for path in [
+            "/opt/android-studio/jbr/bin",
+            "/usr/lib/android-studio/jbr/bin",
+            "/usr/local/android-studio/jbr/bin",
+        ] {
+            if Path::new(path).is_dir() {
+                assert!(search_directories().contains(&PathBuf::from(path)));
+            }
+        }
+        if Path::new("/opt/android-studio/jbr/bin/javac").is_file() {
+            let spec = TOOL_SPECS.iter().find(|tool| tool.id == "javac").unwrap();
+            let diagnostic = build_tool(spec, Path::new("/tmp"));
+            assert!(diagnostic.host_available);
+            assert_eq!(
+                diagnostic.host_executable.as_deref(),
+                Some("/opt/android-studio/jbr/bin/javac")
+            );
         }
     }
 }

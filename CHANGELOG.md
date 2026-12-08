@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+## 0.4.3 - 2026-12-08
+
+RepoTunnel v0.4.3 is a Linux-only reliability, security and workflow update. Windows and macOS installer jobs remain disabled for public releases; version tags run Ubuntu quality checks, Linux package builds and Linux-only publication.
+
+### Highlights
+
+- Hardened workspace file authorization with opened-file identity checks, hard-link protections, and stricter handling of credential-bearing paths and snapshots.
+- Added persistent local MCP server sessions with cached tool discovery, bounded payloads, serialized startup and reconnect recovery.
+- Improved Agents Mission Control responsiveness by reducing redundant snapshot reads and avoiding global mutation-lock contention between independent missions.
+- Expanded reliability coverage across AI Workspace lifecycle management, remote project handoff, task integrity, Phone, Video and related desktop workflows.
 - Updated the Rust `zip` dependency to 9.0.5 to address the critical archive-header security advisory; resolved the website's transitive `undici` and `zod` advisories through lockfile-only upgrades.
 - Improved the ChatGPT Continuation extension's interruption recovery: use in-place continuation while ChatGPT is still generating, and use refresh-based recovery only after generation stops. Added regression tests for both paths.
-- Updated website download and installation instructions to the current published version while preserving historical release notes.
+- Updated GitHub download metadata and installation guidance for the Linux v0.4.3 release while preserving historical release notes.
 
 ## 0.4.2 - 2026-10-29
 

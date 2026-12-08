@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   acceptAgentMissionResult,
   approveAgentMissionGate,
@@ -6,6 +7,7 @@ import {
   createAgentMission,
   deleteAgentMission,
   getAgentMission,
+  refreshAgentMission,
   listAgentMissions,
   pauseAgentMission,
   rejectAgentMissionGate,
@@ -97,6 +99,7 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
   const [removingAgentId, setRemovingAgentId] = useState<string | null>(null);
   const [deletingMission, setDeletingMission] = useState(false);
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [workerPromptText, setWorkerPromptText] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -125,11 +128,18 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
 
   useEffect(() => {
     let cancelled = false;
+    nextSnapshotRequestGeneration();
+    setMissions([]);
+    setSnapshot(null);
+    chooseMission(null);
+    setCreatingMission(false);
+    setDeletingMission(false);
+    setDeleteConfirmation("");
+    setShowArchived(false);
+    setWorkerPromptText("");
+
     if (!workspaceId) {
-      nextSnapshotRequestGeneration();
-      setMissions([]);
-      setSnapshot(null);
-      chooseMission(null);
+      setLoading(false);
       return () => {
         cancelled = true;
         nextSnapshotRequestGeneration();
@@ -137,23 +147,15 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
     }
 
     setLoading(true);
-    setCreatingMission(false);
-    setDeletingMission(false);
-    setDeleteConfirmation("");
     void listAgentMissions(workspaceId)
       .then(async (items) => {
         if (cancelled) return;
         setMissions(items);
-        const currentMissionId = selectedMissionIdRef.current;
-        const nextMissionId = items.some((item) => item.id === currentMissionId)
-          ? currentMissionId
-          : items[0]?.id ?? null;
+        const nextMissionId = items.find((item) => !item.archived)?.id
+          ?? items[0]?.id
+          ?? null;
         chooseMission(nextMissionId);
-        if (!nextMissionId) {
-          nextSnapshotRequestGeneration();
-          setSnapshot(null);
-          return;
-        }
+        if (!nextMissionId) return;
         const generation = nextSnapshotRequestGeneration();
         const nextSnapshot = await getAgentMission(nextMissionId);
         if (!cancelled) applySnapshotIfCurrent(nextMissionId, generation, nextSnapshot);
@@ -173,29 +175,60 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
 
   useEffect(() => {
     setGoalExpanded(false);
+    setWorkerPromptText("");
   }, [selectedMissionId]);
 
   useEffect(() => {
     if (!selectedMissionId || busy) return;
     let cancelled = false;
     let inFlight = false;
-    const interval = window.setInterval(() => {
-      if (cancelled || inFlight || selectedMissionIdRef.current !== selectedMissionId) return;
+    let unlisten: (() => void) | undefined;
+
+    const refresh = async (reconcileLeases: boolean) => {
+      if (
+        cancelled
+        || busy
+        || inFlight
+        || document.visibilityState !== "visible"
+        || selectedMissionIdRef.current !== selectedMissionId
+      ) return;
       inFlight = true;
       const generation = nextSnapshotRequestGeneration();
-      void getAgentMission(selectedMissionId)
-        .then((nextSnapshot) => {
-          if (!cancelled) applySnapshotIfCurrent(selectedMissionId, generation, nextSnapshot);
-        })
-        .catch(() => {
-          // Poll failures are transient and must not spam the global notice surface.
-        })
-        .finally(() => {
-          inFlight = false;
-        });
-    }, 500);
+      try {
+        const nextSnapshot = reconcileLeases
+          ? await refreshAgentMission(selectedMissionId)
+          : await getAgentMission(selectedMissionId);
+        if (!cancelled) applySnapshotIfCurrent(selectedMissionId, generation, nextSnapshot);
+      } catch {
+        // Transient refresh failures are recovered by the next event or fallback refresh.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void listen<string>("repotunnel://agent-mission-updated", (event) => {
+      if (event.payload === selectedMissionId) void refresh(false);
+    })
+      .then((stopListening) => {
+        if (cancelled) stopListening();
+        else unlisten = stopListening;
+      })
+      .catch(() => {
+        // The bounded visibility-aware fallback still keeps the view current.
+      });
+
+    const interval = window.setInterval(() => {
+      void refresh(true);
+    }, 5_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void refresh(true);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       cancelled = true;
+      unlisten?.();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(interval);
     };
   }, [selectedMissionId, busy]);
@@ -206,8 +239,9 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
     setDeleteConfirmation("");
     chooseMission(missionId || null);
     const generation = nextSnapshotRequestGeneration();
+    setSnapshot(null);
     if (!missionId) {
-      setSnapshot(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -443,6 +477,31 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
     }
   }
 
+  async function copyWorkerInstructions() {
+    if (!snapshot) return;
+    const prompt = [
+      "Join and work on this existing RepoTunnel Agents Mission as an independent worker.",
+      `Mission ID: ${snapshot.mission.id}`,
+      "Use the RepoTunnel MCP connection already available in this conversation. Do not switch to GPT Agents or Team Mode.",
+      `1. Call agent_mission_agent with {"mission_id":"${snapshot.mission.id}","action":"join","client_label":"ChatGPT worker"}.`,
+      `2. Call agent_context_packet with {"mission_id":"${snapshot.mission.id}"}.` + " Follow the returned goal, current assignment, acceptance criteria, dependencies, authority revision, and requested paths.",
+      "3. Use agent_mission_status to inspect the shared task graph. Work only on the assignment issued to this worker; do not invent or self-assign overlapping work.",
+      "4. Use agent_mission_task for the assigned planning, implementation, result, review, blocker, or deferred-action operation. Use agent_mission_evidence to attach factual receipts and evaluate task completion.",
+      "5. After every result, review, or answer, fetch the latest context packet and continue with newly assigned work while the Mission is running. Do not stop just because you sent a progress update.",
+      "6. Heartbeat with agent_mission_agent action=heartbeat during long work. Use action=release only when intentionally leaving.",
+      "Never claim work is verified or integrated without the required independent review and factual evidence. Respect the exact workspace scope. Do not publish Git changes, deploy, or perform external/irreversible actions; request the appropriate human gate and continue all useful local work.",
+      "If the RepoTunnel MCP tools are not available in this conversation, report that connection requirement instead of pretending to have joined.",
+    ].join("\n");
+    setWorkerPromptText(prompt);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+      await navigator.clipboard.writeText(prompt);
+      onNotice("Worker instructions copied. Paste them into this or another authorized RepoTunnel AI conversation.");
+    } catch {
+      onNotice("Clipboard unavailable. The copy-ready worker instructions are shown below.");
+    }
+  }
+
   return (
     <section className="agents-panel" aria-label="Agents / Mission Control">
       <div className="agents-header">
@@ -465,7 +524,7 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
           <select
             value={workspaceId ?? ""}
             onChange={(event) => onSelectWorkspace(event.target.value)}
-            disabled={workspaces.length === 0}
+            disabled={workspaces.length === 0 || busy || loading}
           >
             {workspaces.length === 0 ? <option value="">No approved project</option> : null}
             {workspaces.map((workspace) => (
@@ -476,7 +535,7 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
         {missions.length > 0 ? (
           <label>
             Mission
-            <select value={selectedMissionId ?? ""} onChange={(event) => void selectMission(event.target.value)}>
+            <select value={selectedMissionId ?? ""} onChange={(event) => void selectMission(event.target.value)} disabled={busy || loading}>
               {visibleMissions.map((mission) => (
                 <option key={mission.id} value={mission.id}>{mission.archived ? "[Archived] " : ""}{mission.goal.slice(0, 105)}</option>
               ))}
@@ -533,9 +592,12 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
             <div className="agents-health-banner" role="status">
               <div>
                 <strong>{snapshot.mission.status === "pausedByHuman" ? "Mission paused · no active agents" : "No agents currently connected"}</strong>
-                <span>Registered agents are not necessarily live workers. Open the same Mission ID in an authorized AI conversation and have its worker rejoin; RepoTunnel will then resume normal scheduling when the Mission is running.</span>
+                <span>Agents are separate AI conversations connected through RepoTunnel MCP. Copy the worker instructions and paste them into each authorized AI conversation you want to join this Mission.</span>
               </div>
-              <button type="button" onClick={() => void copyMissionId()}>Copy Mission ID</button>
+              <div className="agents-health-actions">
+                <button type="button" onClick={() => void copyMissionId()}>Copy Mission ID</button>
+              </div>
+
             </div>
           ) : null}
 
@@ -598,6 +660,16 @@ function AgentsPanel({ workspaces, selectedWorkspaceId, onSelectWorkspace, onNot
                   <span>Mission ID</span>
                   <code>{snapshot.mission.id}</code>
                   <button type="button" className="agents-inline-action" onClick={() => void copyMissionId()}>Copy ID</button>
+                  <button type="button" className="agents-inline-action" onClick={() => void copyWorkerInstructions()}>Copy worker prompt</button>
+                  {workerPromptText ? (
+                    <textarea
+                      className="agents-worker-prompt"
+                      aria-label="Worker connection instructions"
+                      readOnly
+                      rows={8}
+                      value={workerPromptText}
+                    />
+                  ) : null}
                 </div>
                 <div><span>Status</span><strong>{statusLabels[snapshot.mission.status]}</strong></div>
                 <div><span>Autonomy</span><strong>Full local</strong></div>

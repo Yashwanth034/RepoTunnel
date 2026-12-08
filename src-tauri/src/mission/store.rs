@@ -177,6 +177,55 @@ impl MissionStore {
         )
     }
 
+    pub(super) fn save_mutated(
+        &self,
+        snapshot: &MissionSnapshot,
+        expected_id: &MissionId,
+        expected_workspace_id: &str,
+    ) -> Result<(), String> {
+        snapshot.validate()?;
+        if snapshot.mission().id() != expected_id {
+            return Err("Refusing to change an existing Mission identity.".to_string());
+        }
+        if snapshot.mission().workspace_id() != expected_workspace_id {
+            return Err("Refusing to rewrite an existing Mission workspace identity.".to_string());
+        }
+        if !Self::ensure_directory_or_missing(&self.root, "Agent Mission storage")?
+            || !Self::ensure_directory_or_missing(
+                &self.mission_directory(expected_id),
+                "Agent Mission directory",
+            )?
+        {
+            return Err("Agent Mission was not found while saving its mutation.".to_string());
+        }
+
+        let snapshot_path = self.snapshot_path(expected_id);
+        match fs::symlink_metadata(&snapshot_path) {
+            Ok(metadata) if metadata_is_redirect(&metadata) => {
+                return Err(
+                    "Refusing to save Agent Mission through a symbolic link or reparse point."
+                        .to_string(),
+                );
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err("Refusing to save Agent Mission to a non-regular snapshot.".to_string());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "Agent Mission snapshot disappeared while saving its mutation.".to_string(),
+                );
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not inspect Agent Mission snapshot before saving: {error}"
+                ));
+            }
+        }
+
+        recovery_store::save_json(&snapshot_path, snapshot, SNAPSHOT_LABEL)
+    }
+
     pub(super) fn load(&self, id: &MissionId) -> Result<Option<MissionSnapshot>, String> {
         if !Self::ensure_directory_or_missing(&self.root, "Agent Mission storage")? {
             return Ok(None);
@@ -366,6 +415,43 @@ mod tests {
             .save(&rewritten)
             .expect_err("workspace identity rewrite must fail closed");
         assert!(error.contains("workspace identity"));
+
+        let error = store
+            .save_mutated(&rewritten, rewritten.mission().id(), "workspace-original")
+            .expect_err("optimized mutation save must preserve workspace identity");
+        assert!(error.contains("workspace identity"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optimized_mutation_save_rejects_snapshot_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TestDirectory::new("mutation-save-symlink");
+        let store = MissionStore::new(directory.0.clone());
+        let id = MissionId::parse("mission-mutation-save-link").unwrap();
+        let snapshot = MissionSnapshot::new(
+            AgentMission::new(
+                id.clone(),
+                "workspace".into(),
+                "Reject redirected snapshot writes".into(),
+                100,
+            )
+            .unwrap(),
+        );
+        store.save(&snapshot).unwrap();
+
+        let snapshot_path = store.snapshot_path(&id);
+        fs::remove_file(&snapshot_path).unwrap();
+        let outside = directory.0.join("outside.json");
+        fs::write(&outside, b"protected").unwrap();
+        symlink(&outside, &snapshot_path).unwrap();
+
+        let error = store
+            .save_mutated(&snapshot, &id, "workspace")
+            .expect_err("mutation save must reject redirected snapshot");
+        assert!(error.contains("symbolic link"));
+        assert_eq!(fs::read(outside).unwrap(), b"protected");
     }
 
     #[test]

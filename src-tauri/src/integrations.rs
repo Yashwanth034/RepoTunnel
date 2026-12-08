@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
+    env, fs,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -10,9 +10,13 @@ use tauri::{path::BaseDirectory, AppHandle, Manager};
 
 use crate::{
     access::{resolve_workspace_path, AccessOperation},
+    app_state::AppState,
     hardening, launcher,
-    models::{LaunchActionOutcome, TerminalCommandOutcome, Workspace},
-    terminal,
+    models::{
+        LaunchActionOutcome, ManagedProcessRecord, ManagedProcessStatus, ManagedProcessWaitResult,
+        TerminalCommandOutcome, Workspace,
+    },
+    phone, terminal,
 };
 
 const STORE_FILE: &str = "deep-integrations.json";
@@ -156,23 +160,6 @@ fn detected_application(application_id: &str) -> Option<crate::models::LaunchApp
     launcher::list_applications()
         .into_iter()
         .find(|application| application.id == application_id)
-}
-
-pub(crate) fn action_uses_project_command(integration_id: &str, action: &str) -> bool {
-    !matches!(
-        (integration_id, action),
-        ("android-studio", "open_project")
-            | ("unity", "open")
-            | ("blender", "open")
-            | ("godot", "open_project")
-    )
-}
-
-pub(crate) fn action_requires_source_mutation_transaction(
-    integration_id: &str,
-    action: &str,
-) -> bool {
-    matches!((integration_id, action), ("blender", "run_script"))
 }
 
 fn is_enabled(app: &AppHandle, _workspace_id: &str, integration_id: &str) -> Result<bool, String> {
@@ -330,7 +317,7 @@ fn command_result_at(
         cwd,
         Some(timeout_seconds),
         BTreeMap::new(),
-        true,
+        false,
         false,
         task_binding.cloned(),
     )?;
@@ -597,49 +584,537 @@ pub(crate) fn run_action(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{action_uses_project_command, shell_quote, IntegrationStore, INTEGRATIONS};
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AndroidBuildInstallResult {
+    pub(crate) project_path: String,
+    pub(crate) module: Option<String>,
+    pub(crate) variant: String,
+    pub(crate) build: ManagedProcessRecord,
+    pub(crate) build_wait: Option<ManagedProcessWaitResult>,
+    pub(crate) apk_path: Option<String>,
+    pub(crate) install: Option<crate::phone::PhonePackageMutationReceipt>,
+    pub(crate) message: String,
+}
 
-    #[test]
-    fn task9_deep_integration_launch_only_actions_stay_on_fast_path() {
-        for (integration, action) in [
-            ("android-studio", "open_project"),
-            ("unity", "open"),
-            ("blender", "open"),
-            ("godot", "open_project"),
-        ] {
-            assert!(!action_uses_project_command(integration, action));
-        }
-        for (integration, action) in [
-            ("android-studio", "build"),
-            ("blender", "run_script"),
-            ("godot", "check"),
-            ("docker", "compose_up"),
-        ] {
-            assert!(action_uses_project_command(integration, action));
-        }
+fn valid_android_variant(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 48
+        || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || !value.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Err("Android variant must contain only letters and numbers.".to_string());
     }
+    let mut chars = value.chars();
+    let first = chars
+        .next()
+        .ok_or_else(|| "Android variant is required.".to_string())?;
+    Ok(first.to_ascii_uppercase().to_string() + chars.as_str())
+}
 
-    #[test]
-    fn task9_arbitrary_blender_script_requires_source_mutation_transaction() {
-        assert!(super::action_requires_source_mutation_transaction(
-            "blender",
-            "run_script"
-        ));
-        for (integration, action) in [
-            ("android-studio", "build"),
-            ("android-studio", "test"),
-            ("godot", "check"),
-            ("docker", "compose_up"),
-            ("blender", "render"),
-        ] {
-            assert!(!super::action_requires_source_mutation_transaction(
-                integration,
-                action
+fn valid_gradle_module(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let normalized = if value.starts_with(':') {
+        value.to_string()
+    } else {
+        format!(":{value}")
+    };
+    if normalized.len() > 256
+        || normalized == ":"
+        || normalized.trim_start_matches(':').split(':').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+    {
+        return Err(
+            "Android Gradle module must be a project path such as :app or :feature:login."
+                .to_string(),
+        );
+    }
+    Ok(normalized)
+}
+
+fn android_sdk_has_installed_platforms(sdk_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sdk_root.join("platforms")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry.file_name().to_string_lossy().starts_with("android-")
+            && entry.path().join("android.jar").is_file()
+    })
+}
+
+fn android_sdk_has_build_tools(sdk_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sdk_root.join("build-tools")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if !kind.is_dir() {
+            return false;
+        }
+        let directory = entry.path();
+        [
+            ["aapt2", "aapt2.exe"],
+            ["d8", "d8.bat"],
+            ["zipalign", "zipalign.exe"],
+            ["apksigner", "apksigner.bat"],
+        ]
+        .iter()
+        .all(|names| names.iter().any(|name| directory.join(name).is_file()))
+    })
+}
+
+fn android_sdk_missing_components(sdk_root: &Path) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !sdk_root.join("platform-tools/adb").is_file()
+        && !sdk_root.join("platform-tools/adb.exe").is_file()
+    {
+        missing.push("platform-tools");
+    }
+    if !android_sdk_has_installed_platforms(sdk_root) {
+        missing.push("an installed Android platform");
+    }
+    if !android_sdk_has_build_tools(sdk_root) {
+        missing.push("Android build-tools");
+    }
+    missing
+}
+
+fn android_sdk_incomplete_error(sdk_root: &Path, missing: &[&str]) -> String {
+    format!(
+        "Android SDK at {} is incomplete. Missing: {}. Install a platform matching this project's compileSdk and the corresponding Android build-tools with Android Studio SDK Manager or sdkmanager, then retry. RepoTunnel will not silently install SDK components.",
+        sdk_root.display(),
+        missing.join(", ")
+    )
+}
+
+fn android_sdk_for_project(project_root: &Path) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    let mut incomplete = Vec::new();
+    let properties_path = project_root.join("local.properties");
+    match fs::read_to_string(&properties_path) {
+        Ok(properties) => {
+            if let Some(value) = properties
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("sdk.dir="))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let decoded = value
+                    .replace("\\:", ":")
+                    .replace("\\\\", "\\")
+                    .replace("\\ ", " ");
+                let path = PathBuf::from(decoded);
+                let candidate = if path.is_absolute() {
+                    path
+                } else {
+                    project_root.join(path)
+                };
+                let canonical = candidate.canonicalize().map_err(|error| {
+                    format!(
+                        "Android SDK configured in {} could not be resolved at {}: {error}",
+                        properties_path.display(),
+                        candidate.display()
+                    )
+                })?;
+                let missing = android_sdk_missing_components(&canonical);
+                if !missing.is_empty() {
+                    return Err(android_sdk_incomplete_error(&canonical, &missing));
+                }
+                return Ok(canonical);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Could not read Android SDK configuration {}: {error}",
+                properties_path.display()
             ));
         }
     }
+    for key in ["ANDROID_SDK_ROOT", "ANDROID_HOME"] {
+        if let Some(value) = env::var_os(key) {
+            if !value.is_empty() {
+                candidates.push(PathBuf::from(value));
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join("Android/Sdk"));
+    }
+    candidates.extend([
+        PathBuf::from("/usr/lib/android-sdk"),
+        PathBuf::from("/opt/android-sdk"),
+        PathBuf::from("/usr/local/android-sdk"),
+    ]);
+
+    for candidate in candidates {
+        let Ok(canonical) = candidate.canonicalize() else {
+            continue;
+        };
+        let missing = android_sdk_missing_components(&canonical);
+        if missing.is_empty() {
+            return Ok(canonical);
+        }
+        if canonical.join("platform-tools/adb").is_file()
+            || canonical.join("platform-tools/adb.exe").is_file()
+            || canonical.join("cmdline-tools").is_dir()
+        {
+            incomplete.push((canonical, missing));
+        }
+    }
+    incomplete.sort_by_key(|(_, missing)| missing.len());
+    if let Some((sdk_root, missing)) = incomplete.into_iter().next() {
+        return Err(android_sdk_incomplete_error(&sdk_root, &missing));
+    }
+    Err("A complete Android SDK was not found. Set sdk.dir in local.properties or ANDROID_HOME/ANDROID_SDK_ROOT to an SDK containing platform-tools, an installed Android platform, and Android build-tools.".to_string())
+}
+
+fn android_java_home() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(value) = env::var_os("JAVA_HOME") {
+        candidates.push(PathBuf::from(value));
+    }
+    if let Some(application) = detected_application("android-studio") {
+        if let Ok(executable) = PathBuf::from(application.executable).canonicalize() {
+            if let Some(root) = executable.parent().and_then(Path::parent) {
+                candidates.push(root.join("jbr"));
+                candidates.push(root.join("jre"));
+            }
+        }
+    }
+    candidates.extend([
+        PathBuf::from("/opt/android-studio/jbr"),
+        PathBuf::from("/usr/lib/android-studio/jbr"),
+        PathBuf::from("/usr/lib/jvm/default-java"),
+        PathBuf::from("/usr/lib/jvm/java-21-openjdk-amd64"),
+        PathBuf::from("/usr/lib/jvm/java-17-openjdk-amd64"),
+    ]);
+    candidates
+        .into_iter()
+        .find(|path| path.join("bin/java").is_file() && path.join("bin/javac").is_file())
+}
+
+fn android_build_wait_seconds(value: Option<u64>) -> u64 {
+    value.unwrap_or(10).clamp(1, 60)
+}
+
+fn android_build_process_matches(
+    process: &ManagedProcessRecord,
+    workspace_id: &str,
+    cwd: &str,
+    command: &str,
+    label: &str,
+) -> bool {
+    process.workspace_id == workspace_id
+        && process.cwd == cwd
+        && process.command == command
+        && process.label == label
+}
+
+fn collect_variant_apks(directory: &Path, variant: &str) -> Result<Vec<PathBuf>, String> {
+    fn walk(
+        root: &Path,
+        directory: &Path,
+        variant: &str,
+        depth: usize,
+        found: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
+        if depth > 6 {
+            return Ok(());
+        }
+        let entries = fs::read_dir(directory)
+            .map_err(|error| format!("Could not inspect Android APK outputs: {error}"))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("Could not read Android APK output: {error}"))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|error| format!("Could not inspect Android APK output: {error}"))?;
+            if kind.is_dir() {
+                walk(root, &path, variant, depth + 1, found)?;
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+                && path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::parent)
+                    .map(|parent| {
+                        let variant_path = parent
+                            .components()
+                            .map(|part| part.as_os_str().to_string_lossy())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        variant_path == variant
+                    })
+                    .unwrap_or(false)
+                && !path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("androidtest")
+            {
+                found.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    let mut found = Vec::new();
+    if directory.is_dir() {
+        walk(directory, directory, variant, 0, &mut found)?;
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_install_android(
+    app: &AppHandle,
+    workspace: &Workspace,
+    project_path: &str,
+    module: Option<&str>,
+    variant: &str,
+    package_name: Option<&str>,
+    build_process_id: Option<&str>,
+    wait_seconds: Option<u64>,
+) -> Result<AndroidBuildInstallResult, String> {
+    let project_path = project_path.trim();
+    let project_dir = resolve_workspace_path(workspace, project_path, AccessOperation::Read, true)?;
+    if !project_dir.is_dir() {
+        return Err(
+            "Android project path must be a folder inside the approved workspace.".to_string(),
+        );
+    }
+    if !project_dir.join("settings.gradle").is_file()
+        && !project_dir.join("settings.gradle.kts").is_file()
+    {
+        return Err("No settings.gradle or settings.gradle.kts was found in that folder. Select the Android Gradle project root.".to_string());
+    }
+    if !project_dir.join("build.gradle").is_file()
+        && !project_dir.join("build.gradle.kts").is_file()
+        && !project_dir.join("app/build.gradle").is_file()
+        && !project_dir.join("app/build.gradle.kts").is_file()
+    {
+        return Err("No Android Gradle build file was found in the selected project.".to_string());
+    }
+
+    let device_id = phone::access_status(app)?
+        .selected_device_id
+        .ok_or_else(|| "No Android phone is selected in RepoTunnel Phone Access.".to_string())?;
+    app.state::<AppState>()
+        .phone
+        .preflight_apk_install(app, &device_id)?;
+
+    let sdk = android_sdk_for_project(&project_dir)?;
+    let java_home = android_java_home()
+        .ok_or_else(|| "A full JDK was not found. RepoTunnel needs a JDK (javac included); it can use Android Studio's bundled JBR without opening the IDE.".to_string())?;
+    let variant_name = valid_android_variant(variant)?;
+    let module = module
+        .map(valid_gradle_module)
+        .transpose()?
+        .or_else(|| project_dir.join("app").is_dir().then(|| ":app".to_string()));
+    let task = match module.as_deref() {
+        Some(module) => format!("{module}:assemble{variant_name}"),
+        None => format!("assemble{variant_name}"),
+    };
+    let module_directory = module
+        .as_deref()
+        .map(|value| value.trim_start_matches(':').replace(':', "/"))
+        .filter(|value| !value.is_empty())
+        .map(|value| project_dir.join(value))
+        .unwrap_or_else(|| project_dir.clone());
+    let output_directory = module_directory.join("build/outputs/apk");
+
+    let gradle_args = format!(
+        "--console=plain --build-cache --parallel {}",
+        shell_quote(&task)
+    );
+    let command = format!(
+        "set -e; if [ -x ./gradlew ]; then ./gradlew {gradle_args}; elif [ -f ./gradlew ]; then bash ./gradlew {gradle_args}; elif command -v gradle >/dev/null 2>&1; then gradle {gradle_args}; else echo 'ANDROID_GRADLE_NOT_FOUND: Add the Gradle wrapper (gradlew) to this project.' >&2; exit 127; fi"
+    );
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        "ANDROID_HOME".to_string(),
+        sdk.to_string_lossy().into_owned(),
+    );
+    environment.insert(
+        "ANDROID_SDK_ROOT".to_string(),
+        sdk.to_string_lossy().into_owned(),
+    );
+    environment.insert(
+        "JAVA_HOME".to_string(),
+        java_home.to_string_lossy().into_owned(),
+    );
+    let expected_cwd = if project_path.is_empty() {
+        "."
+    } else {
+        project_path
+    };
+    let build_label = format!("Android Gradle {task}");
+    let (build, queued) = if let Some(process_id) = build_process_id {
+        let process = terminal::get_process(app, process_id)?;
+        if !android_build_process_matches(
+            &process,
+            &workspace.id,
+            expected_cwd,
+            &command,
+            &build_label,
+        ) {
+            return Err(
+                "The supplied build_process_id does not identify this exact Android project, module, and variant build."
+                    .to_string(),
+            );
+        }
+        (process, false)
+    } else {
+        let outcome = terminal::request_process_start_with_task(
+            app,
+            workspace,
+            command,
+            Some(project_path.to_string()),
+            Some(build_label),
+            environment,
+            false,
+            None,
+        )?;
+        (outcome.process, outcome.queued)
+    };
+
+    if queued || build.status == ManagedProcessStatus::Pending {
+        return Ok(AndroidBuildInstallResult {
+            project_path: project_path.to_string(),
+            module,
+            variant: variant.to_string(),
+            build,
+            build_wait: None,
+            apk_path: None,
+            install: None,
+            message: "Android Gradle build is queued for local review; no APK was installed. After accepting it, resume with build_process_id set to build.id.".to_string(),
+        });
+    }
+
+    let build_wait = terminal::wait_process(
+        app,
+        &build.id,
+        Vec::new(),
+        Vec::new(),
+        android_build_wait_seconds(wait_seconds),
+        0,
+        0,
+        32 * 1024,
+    )?;
+    let build = build_wait.process.clone();
+    if build_wait.reason == crate::models::ManagedProcessWaitReason::Timeout
+        || build.status == ManagedProcessStatus::Running
+    {
+        return Ok(AndroidBuildInstallResult {
+            project_path: project_path.to_string(),
+            module,
+            variant: variant.to_string(),
+            build: build.clone(),
+            build_wait: Some(build_wait),
+            apk_path: None,
+            install: None,
+            message: format!(
+                "Android Gradle build is still running. Resume this exact build with build_process_id=\"{}\"; RepoTunnel will not start a duplicate.",
+                build.id
+            ),
+        });
+    }
+    if build.status != ManagedProcessStatus::Exited || build.exit_code != Some(0) {
+        let detail = if !build_wait.output.stderr.trim().is_empty() {
+            build_wait.output.stderr.trim().to_string()
+        } else if !build_wait.output.stdout.trim().is_empty() {
+            build_wait.output.stdout.trim().to_string()
+        } else {
+            build.error.clone().unwrap_or_else(|| {
+                format!(
+                    "Gradle exited with status {:?} and code {:?}.",
+                    build.status, build.exit_code
+                )
+            })
+        };
+        return Err(format!(
+            "Android Gradle build {} failed: {detail}",
+            build.id
+        ));
+    }
+
+    let apks = collect_variant_apks(&output_directory, &variant.to_ascii_lowercase())?;
+    let apk = match apks.as_slice() {
+        [apk] => apk.clone(),
+        [] => return Err(format!(
+            "Gradle completed successfully but no {} APK was found under {}.",
+            variant,
+            output_directory.display()
+        )),
+        _ => return Err(format!(
+            "Gradle produced {} APK splits. Select a universal APK or install the matching split set explicitly; RepoTunnel will not guess which split combination to install.",
+            apks.len()
+        )),
+    };
+    let workspace_root = Path::new(&workspace.path)
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve the approved workspace: {error}"))?;
+    let relative_apk = apk
+        .strip_prefix(&workspace_root)
+        .map_err(|_| "The Android APK output escaped the approved project.".to_string())?
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let state = app.state::<AppState>();
+    let install = state.phone.install_apk_from_workspace(
+        app,
+        &device_id,
+        workspace,
+        &relative_apk,
+        package_name,
+    )?;
+
+    let build_duration_ms = build
+        .started_at
+        .zip(build.exited_at)
+        .map(|(started, exited)| exited.saturating_sub(started))
+        .unwrap_or_default();
+    Ok(AndroidBuildInstallResult {
+        project_path: project_path.to_string(),
+        module,
+        variant: variant.to_string(),
+        build,
+        build_wait: Some(build_wait),
+        apk_path: Some(relative_apk),
+        install: Some(install),
+        message: format!(
+            "Built and installed the {} variant without opening Android Studio (build: {} ms).",
+            variant, build_duration_ms
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        android_build_process_matches, android_build_wait_seconds, android_sdk_for_project,
+        collect_variant_apks, shell_quote, valid_android_variant, valid_gradle_module,
+        IntegrationStore, INTEGRATIONS,
+    };
+    use crate::models::{ManagedProcessRecord, ManagedProcessStatus};
+    use std::fs;
 
     #[test]
     fn exposes_exactly_five_integrations() {
@@ -649,6 +1124,176 @@ mod tests {
     #[test]
     fn shell_quotes_workspace_targets() {
         assert_eq!(shell_quote("a'b.py"), "'a'\"'\"'b.py'");
+    }
+
+    #[test]
+    fn android_build_wait_is_bounded_and_returns_quickly_by_default() {
+        assert_eq!(android_build_wait_seconds(None), 10);
+        assert_eq!(android_build_wait_seconds(Some(1)), 1);
+        assert_eq!(android_build_wait_seconds(Some(30)), 30);
+        assert_eq!(android_build_wait_seconds(Some(600)), 60);
+        assert_eq!(android_build_wait_seconds(Some(0)), 1);
+    }
+
+    #[test]
+    fn android_build_resume_requires_same_workspace_project_command_and_variant() {
+        let process = ManagedProcessRecord {
+            id: "process-android-test".to_string(),
+            workspace_id: "workspace-a".to_string(),
+            workspace_name: "A".to_string(),
+            label: "Android Gradle :app:assembleDebug".to_string(),
+            command: "./gradlew --console=plain --build-cache --parallel ':app:assembleDebug'"
+                .to_string(),
+            cwd: "mobile".to_string(),
+            status: ManagedProcessStatus::Running,
+            pid: Some(1234),
+            created_at: 1,
+            started_at: Some(2),
+            updated_at: 3,
+            exited_at: None,
+            exit_code: None,
+            restart_count: 0,
+            error: None,
+        };
+
+        assert!(android_build_process_matches(
+            &process,
+            "workspace-a",
+            "mobile",
+            &process.command,
+            &process.label,
+        ));
+        assert!(!android_build_process_matches(
+            &process,
+            "workspace-b",
+            "mobile",
+            &process.command,
+            &process.label,
+        ));
+        assert!(!android_build_process_matches(
+            &process,
+            "workspace-a",
+            "other-project",
+            &process.command,
+            &process.label,
+        ));
+        assert!(!android_build_process_matches(
+            &process,
+            "workspace-a",
+            "mobile",
+            "./gradlew assembleRelease",
+            &process.label,
+        ));
+        assert!(!android_build_process_matches(
+            &process,
+            "workspace-a",
+            "mobile",
+            &process.command,
+            "Android Gradle :app:assembleRelease",
+        ));
+    }
+
+    #[test]
+    fn android_sdk_selection_rejects_platform_tools_only_installations() {
+        let sdk = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(sdk.path().join("platform-tools")).unwrap();
+        fs::write(sdk.path().join("platform-tools/adb"), b"").unwrap();
+        fs::write(
+            project.path().join("local.properties"),
+            format!("sdk.dir={}\n", sdk.path().display()),
+        )
+        .unwrap();
+
+        let error = android_sdk_for_project(project.path()).unwrap_err();
+        assert!(error.contains("incomplete"));
+        assert!(error.contains("Android platform"));
+        assert!(error.contains("Android build-tools"));
+    }
+
+    #[test]
+    fn android_sdk_selection_rejects_partial_build_tools() {
+        let sdk = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(sdk.path().join("platform-tools")).unwrap();
+        fs::write(sdk.path().join("platform-tools/adb"), b"").unwrap();
+        fs::create_dir_all(sdk.path().join("platforms/android-35")).unwrap();
+        fs::write(sdk.path().join("platforms/android-35/android.jar"), b"").unwrap();
+        fs::create_dir_all(sdk.path().join("build-tools/35.0.0")).unwrap();
+        fs::write(sdk.path().join("build-tools/35.0.0/aapt2"), b"").unwrap();
+        fs::write(
+            project.path().join("local.properties"),
+            format!("sdk.dir={}\n", sdk.path().display()),
+        )
+        .unwrap();
+
+        let error = android_sdk_for_project(project.path()).unwrap_err();
+        assert!(error.contains("Android build-tools"));
+    }
+
+    #[test]
+    fn android_sdk_selection_accepts_platform_and_build_tools() {
+        let sdk = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(sdk.path().join("platform-tools")).unwrap();
+        fs::write(sdk.path().join("platform-tools/adb"), b"").unwrap();
+        fs::create_dir_all(sdk.path().join("platforms/android-35")).unwrap();
+        fs::write(sdk.path().join("platforms/android-35/android.jar"), b"").unwrap();
+        fs::create_dir_all(sdk.path().join("build-tools/35.0.0")).unwrap();
+        for name in ["aapt2", "d8", "zipalign", "apksigner"] {
+            fs::write(sdk.path().join("build-tools/35.0.0").join(name), b"").unwrap();
+        }
+        fs::write(
+            project.path().join("local.properties"),
+            format!("sdk.dir={}\n", sdk.path().display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            android_sdk_for_project(project.path()).unwrap(),
+            sdk.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn accepts_android_variants_and_rejects_gradle_task_injection() {
+        assert_eq!(valid_android_variant("debug").unwrap(), "Debug");
+        assert_eq!(valid_android_variant("freeDebug").unwrap(), "FreeDebug");
+        assert!(valid_android_variant("debug; touch /tmp/pwned").is_err());
+        assert_eq!(valid_gradle_module(":app").unwrap(), ":app");
+        assert_eq!(
+            valid_gradle_module("feature:login").unwrap(),
+            ":feature:login"
+        );
+        assert!(valid_gradle_module(":app;rm -rf /").is_err());
+        assert!(valid_gradle_module(":../outside").is_err());
+    }
+
+    #[test]
+    fn selects_only_the_requested_android_variant_apk() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("app/build/outputs/apk");
+        let debug = output.join("debug");
+        let free_debug = output.join("free/debug");
+        fs::create_dir_all(&debug).unwrap();
+        fs::create_dir_all(&free_debug).unwrap();
+        fs::write(debug.join("app-debug.apk"), b"debug").unwrap();
+        fs::write(free_debug.join("app-free-debug.apk"), b"free-debug").unwrap();
+        fs::write(debug.join("app-debug-androidTest.apk"), b"test").unwrap();
+
+        let debug_apks = collect_variant_apks(&output, "debug").unwrap();
+        assert_eq!(debug_apks.len(), 1);
+        assert_eq!(
+            debug_apks[0].file_name().unwrap().to_string_lossy(),
+            "app-debug.apk"
+        );
+
+        let free_apks = collect_variant_apks(&output, "freedebug").unwrap();
+        assert_eq!(free_apks.len(), 1);
+        assert_eq!(
+            free_apks[0].file_name().unwrap().to_string_lossy(),
+            "app-free-debug.apk"
+        );
     }
 
     #[test]

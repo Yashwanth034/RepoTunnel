@@ -527,17 +527,6 @@ fn provision_for_binding(
     Ok((base_root, task_workspace))
 }
 
-pub(crate) fn read_bound_task_file(
-    app: &AppHandle,
-    workspace: &Workspace,
-    binding: &MissionMutationBinding,
-    path: &str,
-) -> Result<Vec<u8>, String> {
-    let (base_root, task_workspace) =
-        provision_for_binding(app, workspace, binding, TaskWorkspaceBackend::SparseOverlay)?;
-    read_task_file_at(&base_root, &task_workspace, path)
-}
-
 pub(crate) fn stage_bound_write(
     app: &AppHandle,
     workspace: &Workspace,

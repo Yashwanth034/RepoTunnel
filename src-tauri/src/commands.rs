@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -631,6 +632,83 @@ fn image_mime_type(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn read_workspace_preview_bytes(
+    workspace: &Workspace,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(u64, Vec<u8>), String> {
+    let before =
+        fs::symlink_metadata(path).map_err(|error| format!("Could not inspect image: {error}"))?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err("The requested preview target is not a regular file.".to_string());
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Could not safely open image: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened image: {error}"))?;
+    if !metadata.is_file() {
+        return Err("The opened preview target is not a regular file.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != metadata.dev() || before.ino() != metadata.ino() || metadata.nlink() != 1
+        {
+            return Err("The image changed identity or has unsafe hard links.".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != metadata.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != metadata.volume_serial_number())
+            || metadata.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err("The image changed identity or is a reparse point.".to_string());
+        }
+    }
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "That image is larger than the {} MB built-in preview limit. Open it externally instead.",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    (&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read image: {error}"))?;
+    let after = file
+        .metadata()
+        .map_err(|error| format!("Could not recheck opened image: {error}"))?;
+    if bytes.len() as u64 != metadata.len() || after.len() != metadata.len() {
+        return Err("The image changed while its preview was being read.".to_string());
+    }
+
+    Ok((metadata.len(), bytes))
+}
+
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -666,19 +744,12 @@ pub fn preview_workspace_image(
     let mime_type = image_mime_type(&path).ok_or_else(|| {
         "That file type is not supported by the built-in image preview.".to_string()
     })?;
-    let metadata =
-        fs::metadata(&path).map_err(|error| format!("Could not inspect image: {error}"))?;
-    if !metadata.is_file() {
-        return Err("The requested preview target is not a file.".to_string());
-    }
-    if metadata.len() > MAX_PREVIEW_BYTES {
-        return Err("That image is larger than the 12 MB built-in preview limit. Open it externally instead.".to_string());
-    }
-    let bytes = fs::read(&path).map_err(|error| format!("Could not read image: {error}"))?;
+    let (size, bytes) = read_workspace_preview_bytes(&workspace, &path, MAX_PREVIEW_BYTES)?;
+
     Ok(ImagePreview {
         path: relative_path,
         mime_type: mime_type.to_string(),
-        size: metadata.len(),
+        size,
         data_base64: encode_base64(&bytes),
     })
 }
@@ -5304,6 +5375,16 @@ pub fn get_agent_mission(
 }
 
 #[tauri::command]
+pub fn refresh_agent_mission(
+    app: AppHandle,
+    mission_id: String,
+) -> Result<mission::MissionSnapshot, String> {
+    let current = mission::snapshot(&app, &mission_id)?;
+    let _ = approved_workspace(&app, current.mission().workspace_id())?;
+    mission::refresh_agent_mission(&app, &mission_id)
+}
+
+#[tauri::command]
 pub fn submit_agent_mission_directive(
     app: AppHandle,
     mission_id: String,
@@ -5647,6 +5728,48 @@ mod tests {
             change_policy: WorkspaceChangePolicy::Automatic,
             command_policy: CommandPolicy::Automatic,
         }
+    }
+
+    fn workspace_at(root: &Path) -> Workspace {
+        Workspace {
+            id: "preview-test".to_string(),
+            name: "Preview test".to_string(),
+            path: root.to_string_lossy().into_owned(),
+            added_at: 0,
+            access_mode: WorkspaceAccessMode::ReadWrite,
+            change_policy: WorkspaceChangePolicy::Automatic,
+            command_policy: CommandPolicy::Automatic,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_preview_reads_only_an_authorized_opened_regular_file() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = workspace_at(root.path());
+        let ordinary = root.path().join("ordinary.png");
+        std::fs::write(&ordinary, b"valid-image").unwrap();
+
+        let (size, bytes) = read_workspace_preview_bytes(&workspace, &ordinary, 1024).unwrap();
+        assert_eq!(size, 11);
+        assert_eq!(bytes, b"valid-image");
+
+        let secret = root.path().join(".env");
+        std::fs::write(&secret, b"TOKEN=private").unwrap();
+        let alias = root.path().join("alias.png");
+        symlink(&secret, &alias).unwrap();
+        assert!(read_workspace_preview_bytes(&workspace, &alias, 1024).is_err());
+
+        let hardlink = root.path().join("hardlink.png");
+        std::fs::hard_link(&secret, &hardlink).unwrap();
+        assert!(read_workspace_preview_bytes(&workspace, &hardlink, 1024).is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_image = outside.path().join("outside.png");
+        std::fs::write(&outside_image, b"outside").unwrap();
+        assert!(read_workspace_preview_bytes(&workspace, &outside_image, 1024).is_err());
     }
 
     #[test]

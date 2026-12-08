@@ -837,6 +837,44 @@ pub(crate) fn preview_standalone_task_advisory(
     Ok(())
 }
 
+pub(crate) fn authorize_trusted_local_mutation(
+    workspace_id: &str,
+    operation: TaskOperationClass,
+    raw_paths: &[&str],
+) -> Result<AuthorizedMutationGuard, String> {
+    let paths = raw_paths
+        .iter()
+        .map(|path| NormalizedTaskPath::trusted_local(*path))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AuthorizedMutationGuard {
+        workspace_id: workspace_id.to_string(),
+        operation,
+        paths,
+        task_binding: None,
+        mission_binding: None,
+        team_authorization: None,
+        target_generations: Vec::new(),
+    })
+}
+
+pub(crate) fn authorize_trusted_local_workspace_mutation(
+    app: &AppHandle,
+    workspace: &Workspace,
+    operation: TaskOperationClass,
+    raw_paths: &[&str],
+    team_client_key: Option<&str>,
+) -> Result<AuthorizedMutationGuard, String> {
+    let team_paths = raw_paths
+        .iter()
+        .map(|path| (*path).to_string())
+        .collect::<Vec<_>>();
+    let team_authorization =
+        crate::team::assert_paths_available(app, &workspace.id, &team_paths, team_client_key)?;
+    authorize_trusted_local_mutation(&workspace.id, operation, raw_paths)?
+        .with_team_authorization(team_authorization)?
+        .capture_target_generations(workspace)
+}
+
 pub(crate) fn authorize_workspace_mutation(
     app: &AppHandle,
     principal: &TaskPrincipal,
@@ -1019,6 +1057,10 @@ pub(crate) fn tool_policy(tool_name: &str) -> Option<TaskToolPolicy> {
         "rea_status"
         | "rea_list_tools"
         | "rea_call"
+        | "tool_search"
+        | "tool_call_many"
+        | "workspace_batch"
+        | "local_mcp_list_tools"
         | "structural_code_search"
         | "structural_code_rewrite_preview"
         | "search_mcp_registry"
@@ -1164,6 +1206,9 @@ pub(crate) fn tool_policy(tool_name: &str) -> Option<TaskToolPolicy> {
         // RepoTunnel control state but do not grant project write authority.
         "update_project_memory"
         | "upsert_project_knowledge"
+        | "tool_call"
+        | "tool_call_sequence"
+        | "local_mcp_call_tool"
         | "start_completion_proof"
         | "attach_completion_proof_evidence"
         | "queue_chatgpt_extension_message"
@@ -1197,7 +1242,6 @@ pub(crate) fn tool_policy(tool_name: &str) -> Option<TaskToolPolicy> {
         "rename_entry" | "move_entry" => TaskToolPolicy::project(Op::RenameMove),
         "delete_entry" => TaskToolPolicy::project(Op::Delete),
         "run_command" | "run_terminal_command" => TaskToolPolicy::project(Op::TerminalVerification),
-        "run_source_mutating_command" => TaskToolPolicy::project(Op::SourceMutatingCommand),
         "start_process" | "stop_process" | "restart_process" => {
             TaskToolPolicy::project(Op::ManagedProcess)
         }
@@ -1215,7 +1259,9 @@ pub(crate) fn tool_policy(tool_name: &str) -> Option<TaskToolPolicy> {
         "create_project" => TaskToolPolicy::external(Op::CreateProject),
         "clone_repository" => TaskToolPolicy::external(Op::CloneRepository),
         "request_external_file" => TaskToolPolicy::external(Op::TempImport),
-        "phone_install_semantic_helper" => TaskToolPolicy::external(Op::InstallationSetup),
+        "phone_install_semantic_helper" | "android_build_install" => {
+            TaskToolPolicy::external(Op::InstallationSetup)
+        },
         "phone_pause_accessibility_for_payment"
         | "phone_open_semantic_helper_settings"
         | "phone_semantic_action"
@@ -2342,17 +2388,12 @@ mod tests {
     }
 
     #[test]
-    fn task8_source_mutating_command_tool_is_separate_from_verification_terminal() {
+    fn legacy_source_mutating_command_has_no_task_tool_policy() {
+        assert!(tool_policy("run_source_mutating_command").is_none());
         assert_eq!(
             tool_policy("run_terminal_command"),
             Some(TaskToolPolicy::project(
                 TaskOperationClass::TerminalVerification
-            ))
-        );
-        assert_eq!(
-            tool_policy("run_source_mutating_command"),
-            Some(TaskToolPolicy::project(
-                TaskOperationClass::SourceMutatingCommand
             ))
         );
     }

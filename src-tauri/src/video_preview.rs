@@ -1,7 +1,6 @@
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap},
+    collections::HashMap,
     fs,
-    hash::{Hash, Hasher},
     io::{self, Read, Seek, SeekFrom, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -12,12 +11,13 @@ use std::{
 };
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::{path::BaseDirectory, AppHandle, Manager};
 
 use crate::{access::AccessOperation, models::Workspace, video, video_production};
 
 const PREVIEW_CACHE_DIR: &str = "video-preview";
-const PREVIEW_PROFILE_VERSION: u8 = 2;
+const PREVIEW_PROFILE_VERSION: u8 = 3;
 const MAX_PREVIEW_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 fn preview_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
@@ -38,6 +38,7 @@ fn preview_lock(path: &Path) -> Result<Arc<Mutex<()>>, String> {
 #[derive(Clone)]
 struct PreviewHttpEntry {
     path: PathBuf,
+    cache_root: PathBuf,
     mime_type: String,
 }
 
@@ -154,14 +155,14 @@ fn serve_preview_request(
         return;
     };
 
-    let Ok(metadata) = fs::metadata(&entry.path) else {
+    let Ok(mut file) = open_cached_preview_file(&entry.cache_root, &entry.path) else {
         write_http_error(&mut stream, "404 Not Found", "");
         return;
     };
-    if !metadata.is_file() {
+    let Ok(metadata) = file.metadata() else {
         write_http_error(&mut stream, "404 Not Found", "");
         return;
-    }
+    };
     let size = metadata.len();
 
     let range_header = lines.find_map(|line| {
@@ -199,9 +200,6 @@ fn serve_preview_request(
         return;
     }
 
-    let Ok(mut file) = fs::File::open(&entry.path) else {
-        return;
-    };
     if file.seek(SeekFrom::Start(start)).is_err() {
         return;
     }
@@ -253,6 +251,7 @@ fn register_preview_http_url(
     path: &Path,
     mime_type: &str,
 ) -> Result<String, String> {
+    let cache_root = preview_cache_root(app)?;
     let validated = validated_cached_preview(app, &path.to_string_lossy())?;
     let server = preview_http_server()?;
     let token = random_preview_token()?;
@@ -264,6 +263,7 @@ fn register_preview_http_url(
             token.clone(),
             PreviewHttpEntry {
                 path: validated,
+                cache_root,
                 mime_type: mime_type.to_string(),
             },
         );
@@ -340,15 +340,166 @@ fn protect_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_regular_file(source: &Path, destination: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(source)
+fn open_project_source_file(workspace: &Workspace, source: &Path) -> Result<fs::File, String> {
+    let before = fs::symlink_metadata(source)
         .map_err(|error| format!("Could not inspect Video Project preview source: {error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if before.file_type().is_symlink() || !before.is_file() {
         return Err("Video Project preview source must be a regular file.".to_string());
     }
-    fs::copy(source, destination)
-        .map_err(|error| format!("Could not prepare Video Project preview: {error}"))?;
-    protect_file(destination)
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(source)
+        .map_err(|error| format!("Could not safely open Video Project preview source: {error}"))?;
+    let opened = file.metadata().map_err(|error| {
+        format!("Could not inspect opened Video Project preview source: {error}")
+    })?;
+    if !opened.is_file() {
+        return Err("Opened Video Project preview source is not a regular file.".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Err(
+                "Video Project preview source changed identity or has unsafe hard links."
+                    .to_string(),
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err(
+                "Video Project preview source changed identity or is a reparse point.".to_string(),
+            );
+        }
+    }
+
+    crate::access::ensure_opened_file_authorized(workspace, &file)?;
+    Ok(file)
+}
+
+struct StagedPreviewSource {
+    path: PathBuf,
+    fingerprint: String,
+}
+
+impl Drop for StagedPreviewSource {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn stage_project_source(
+    workspace: &Workspace,
+    source: &Path,
+    root: &Path,
+) -> Result<StagedPreviewSource, String> {
+    let mut source_file = open_project_source_file(workspace, source)?;
+    let initial = source_file.metadata().map_err(|error| {
+        format!("Could not inspect opened Video Project preview source: {error}")
+    })?;
+    let source_extension = extension(source);
+    let staged_extension = if source_extension.is_empty() {
+        "bin"
+    } else {
+        source_extension.as_str()
+    };
+    let staged_path = root.join(format!(
+        ".source-{}.{}",
+        random_preview_token()?,
+        staged_extension
+    ));
+
+    let result = (|| -> Result<String, String> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let mut staged_file = options.open(&staged_path).map_err(|error| {
+            format!("Could not create private Video Project staging file: {error}")
+        })?;
+
+        let mut hasher = Sha256::new();
+        hasher.update([PREVIEW_PROFILE_VERSION]);
+        hasher.update(source_extension.as_bytes());
+        let mut copied = 0_u64;
+        let mut buffer = [0_u8; 1024 * 1024];
+        loop {
+            let read = source_file
+                .read(&mut buffer)
+                .map_err(|error| format!("Could not read Video Project preview source: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            staged_file.write_all(&buffer[..read]).map_err(|error| {
+                format!("Could not stage Video Project preview source: {error}")
+            })?;
+            hasher.update(&buffer[..read]);
+            copied = copied.saturating_add(read as u64);
+        }
+        staged_file.sync_all().map_err(|error| {
+            format!("Could not flush private Video Project staging file: {error}")
+        })?;
+
+        let final_source_metadata = source_file
+            .metadata()
+            .map_err(|error| format!("Could not recheck opened Video Project source: {error}"))?;
+        if copied != initial.len() || final_source_metadata.len() != initial.len() {
+            return Err(
+                "Video Project preview source changed while it was being staged.".to_string(),
+            );
+        }
+        if initial.modified().ok() != final_source_metadata.modified().ok() {
+            return Err(
+                "Video Project preview source changed while it was being staged.".to_string(),
+            );
+        }
+
+        drop(staged_file);
+        protect_file(&staged_path)?;
+        let digest = hasher.finalize();
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    })();
+
+    let fingerprint = match result {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => {
+            let _ = fs::remove_file(&staged_path);
+            return Err(error);
+        }
+    };
+
+    Ok(StagedPreviewSource {
+        path: staged_path,
+        fingerprint,
+    })
 }
 
 fn project_media_path(
@@ -532,32 +683,53 @@ fn run_ffmpeg(
     run_ffmpeg_program(&ffmpeg, source, output, kind)
 }
 
-fn preview_fingerprint(source: &Path) -> Result<u64, String> {
-    let metadata = fs::metadata(source)
-        .map_err(|error| format!("Could not inspect Video Project preview source: {error}"))?;
-    let mut hasher = DefaultHasher::new();
-    PREVIEW_PROFILE_VERSION.hash(&mut hasher);
-    source.to_string_lossy().hash(&mut hasher);
-    metadata.len().hash(&mut hasher);
-    metadata
-        .modified()
-        .ok()
-        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_nanos())
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    Ok(hasher.finish())
-}
-
 fn preview_media(
     app: &AppHandle,
+    workspace: &Workspace,
     allow_automatic_install: bool,
     source: &Path,
     root: &Path,
 ) -> Result<(PathBuf, String), String> {
     let ext = extension(source);
+    if !matches!(
+        ext.as_str(),
+        "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "mpg"
+            | "mpeg"
+            | "wmv"
+            | "3gp"
+            | "ts"
+            | "mts"
+            | "m2ts"
+            | "wav"
+            | "mp3"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "aac"
+            | "flac"
+            | "wma"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+    ) {
+        return Err(
+            "This Video Project file does not have a supported built-in preview format."
+                .to_string(),
+        );
+    }
+    let staged = stage_project_source(workspace, source, root)?;
+    let webview_safe = matches!(ext.as_str(), "mp4" | "m4v") && webview_safe_mp4(&staged.path);
     let (kind, native, destination_ext, mime) = match ext.as_str() {
-        "mp4" | "m4v" if webview_safe_mp4(source) => ("video-copy", false, "mp4", "video/mp4"),
+        "mp4" | "m4v" if webview_safe => ("video-copy", false, "mp4", "video/mp4"),
         "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "mpg" | "mpeg" | "wmv" | "3gp" | "ts"
         | "mts" | "m2ts" => ("video", false, "mp4", "video/mp4"),
         "wav" => ("audio", true, "wav", "audio/wav"),
@@ -578,8 +750,10 @@ fn preview_media(
             )
         }
     };
-    let fingerprint = preview_fingerprint(source)?;
-    let destination = root.join(format!("preview-{fingerprint:016x}.{destination_ext}"));
+    let destination = root.join(format!(
+        "preview-{}.{}",
+        staged.fingerprint, destination_ext
+    ));
     let lock = preview_lock(&destination)?;
     let _guard = lock
         .lock()
@@ -591,13 +765,16 @@ fn preview_media(
             .unwrap_or(true)
     {
         if native {
-            copy_regular_file(source, &destination)?;
+            fs::copy(&staged.path, &destination)
+                .map_err(|error| format!("Could not prepare Video Project preview: {error}"))?;
+            protect_file(&destination)?;
         } else {
             let temporary = root.join(format!(
-                ".preview-{fingerprint:016x}.part.{destination_ext}"
+                ".preview-{}.part.{}",
+                staged.fingerprint, destination_ext
             ));
             let _ = fs::remove_file(&temporary);
-            run_ffmpeg(app, allow_automatic_install, source, &temporary, kind)?;
+            run_ffmpeg(app, allow_automatic_install, &staged.path, &temporary, kind)?;
             fs::rename(&temporary, &destination)
                 .map_err(|error| format!("Could not finalize Video Project preview: {error}"))?;
             protect_file(&destination)?;
@@ -626,15 +803,18 @@ fn prepare_subtitle(
         return Ok((None, None));
     };
     let source = project_media_path(workspace, project, relative)?;
+    let staged = stage_project_source(workspace, &source, root)?;
     let ext = extension(&source);
     let destination = root.join("captions.vtt");
     if ext == "vtt" {
-        copy_regular_file(&source, &destination)?;
+        fs::copy(&staged.path, &destination)
+            .map_err(|error| format!("Could not prepare Video Project subtitles: {error}"))?;
+        protect_file(&destination)?;
     } else if matches!(ext.as_str(), "srt" | "ass" | "ssa") {
         run_ffmpeg(
             app,
             project.resource_policy.allow_automatic_package_install,
-            &source,
+            &staged.path,
             &destination,
             "subtitle",
         )?;
@@ -657,6 +837,7 @@ fn prepare_relative(
 
     let (destination, mime_type) = preview_media(
         app,
+        workspace,
         project.resource_policy.allow_automatic_package_install,
         &source,
         &root,
@@ -721,14 +902,16 @@ pub(crate) fn prepare_file_preview(
     prepare_relative(app, workspace, &project, relative_path, include_subtitle)
 }
 
-fn validated_cached_preview(app: &AppHandle, preview_path: &str) -> Result<PathBuf, String> {
-    let cache_root = app
-        .path()
+fn preview_cache_root(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
         .resolve(PREVIEW_CACHE_DIR, BaseDirectory::AppData)
-        .map_err(|error| format!("Could not resolve private video preview cache: {error}"))?;
-    let cache_root = cache_root
+        .map_err(|error| format!("Could not resolve private video preview cache: {error}"))?
         .canonicalize()
-        .map_err(|error| format!("Could not inspect private video preview cache: {error}"))?;
+        .map_err(|error| format!("Could not inspect private video preview cache: {error}"))
+}
+
+fn validated_cached_preview(app: &AppHandle, preview_path: &str) -> Result<PathBuf, String> {
+    let cache_root = preview_cache_root(app)?;
     let candidate = PathBuf::from(preview_path);
     let metadata = fs::symlink_metadata(&candidate)
         .map_err(|error| format!("Could not inspect prepared video preview: {error}"))?;
@@ -746,6 +929,85 @@ fn validated_cached_preview(app: &AppHandle, preview_path: &str) -> Result<PathB
     Ok(candidate)
 }
 
+fn open_cached_preview_file(cache_root: &Path, path: &Path) -> Result<fs::File, String> {
+    let cache_root = cache_root
+        .canonicalize()
+        .map_err(|error| format!("Could not inspect private video preview cache: {error}"))?;
+    let before = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect prepared video preview: {error}"))?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err("Prepared video preview must be a regular file.".to_string());
+    }
+    let candidate = path
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve prepared video preview: {error}"))?;
+    if !candidate.starts_with(&cache_root) {
+        return Err(
+            "Prepared video preview escaped RepoTunnel's private preview cache.".to_string(),
+        );
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(&candidate)
+        .map_err(|error| format!("Could not safely open prepared video preview: {error}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened video preview: {error}"))?;
+    if !opened.is_file() {
+        return Err("Opened video preview is not a regular file.".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Err("Prepared video preview changed identity or has unsafe hard links.".into());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|error| format!("Could not verify opened video preview: {error}"))?;
+        let opened_path = opened_path
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(PathBuf::from)
+            .unwrap_or(opened_path);
+        if !opened_path.starts_with(&cache_root) {
+            return Err("Opened video preview escaped RepoTunnel's private cache.".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Err("Prepared video preview changed identity or is a reparse point.".into());
+        }
+    }
+
+    Ok(file)
+}
+
 pub(crate) fn read_preview_chunk(
     app: &AppHandle,
     preview_path: &str,
@@ -758,9 +1020,12 @@ pub(crate) fn read_preview_chunk(
         ));
     }
 
+    let cache_root = preview_cache_root(app)?;
     let path = validated_cached_preview(app, preview_path)?;
-    let metadata = fs::metadata(&path)
-        .map_err(|error| format!("Could not inspect prepared video preview: {error}"))?;
+    let mut file = open_cached_preview_file(&cache_root, &path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened video preview: {error}"))?;
     if offset >= metadata.len() {
         return Ok(Vec::new());
     }
@@ -768,8 +1033,6 @@ pub(crate) fn read_preview_chunk(
     let remaining = metadata.len() - offset;
     let read_len = usize::try_from(length.min(remaining))
         .map_err(|_| "Video preview chunk is too large for this system.".to_string())?;
-    let mut file = fs::File::open(&path)
-        .map_err(|error| format!("Could not open prepared video preview: {error}"))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| format!("Could not seek prepared video preview: {error}"))?;
     let mut buffer = vec![0_u8; read_len];
@@ -803,9 +1066,11 @@ mod tests {
     };
 
     use super::{
-        parse_range, preview_http_server, preview_lock, random_preview_token, run_ffmpeg_program,
-        safe_component, webview_safe_mp4, PreviewHttpEntry,
+        open_cached_preview_file, parse_range, preview_http_server, preview_lock,
+        random_preview_token, run_ffmpeg_program, safe_component, stage_project_source,
+        webview_safe_mp4, PreviewHttpEntry,
     };
+    use crate::models::{CommandPolicy, Workspace, WorkspaceAccessMode, WorkspaceChangePolicy};
 
     fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
@@ -818,6 +1083,91 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    fn temp_workspace(label: &str) -> (PathBuf, Workspace) {
+        let root = temp_dir(label);
+        let workspace = Workspace {
+            id: "video-preview-test".to_string(),
+            name: "Video preview test".to_string(),
+            path: root.to_string_lossy().into_owned(),
+            added_at: 0,
+            access_mode: WorkspaceAccessMode::ReadWrite,
+            change_policy: WorkspaceChangePolicy::Automatic,
+            command_policy: CommandPolicy::Automatic,
+        };
+        (root, workspace)
+    }
+
+    #[test]
+    fn preview_staging_is_authorized_and_fingerprints_actual_content() {
+        let (root, workspace) = temp_workspace("content-fingerprint");
+        let source = root.join("clip.png");
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&source, b"first").unwrap();
+
+        let first = stage_project_source(&workspace, &source, &cache).unwrap();
+        assert_eq!(fs::read(&first.path).unwrap(), b"first");
+        let first_fingerprint = first.fingerprint.clone();
+        let staged_path = first.path.clone();
+        drop(first);
+        assert!(!staged_path.exists());
+
+        fs::write(&source, b"other").unwrap();
+        let second = stage_project_source(&workspace, &source, &cache).unwrap();
+        assert_eq!(fs::read(&second.path).unwrap(), b"other");
+        assert_ne!(first_fingerprint, second.fingerprint);
+        drop(second);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preview_staging_rejects_sensitive_symlink_targets_and_hardlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (root, workspace) = temp_workspace("source-boundaries");
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let secret = root.join(".env");
+        fs::write(&secret, b"TOKEN=must-not-leak").unwrap();
+
+        let symlink_source = root.join("image.png");
+        symlink(&secret, &symlink_source).unwrap();
+        assert!(stage_project_source(&workspace, &symlink_source, &cache).is_err());
+
+        let hardlink_source = root.join("photo.png");
+        fs::hard_link(&secret, &hardlink_source).unwrap();
+        assert!(stage_project_source(&workspace, &hardlink_source, &cache).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_preview_open_rejects_symlink_escape_and_keeps_opened_identity() {
+        use std::os::unix::fs::symlink;
+
+        let cache = temp_dir("cache-boundary");
+        let outside = temp_dir("cache-outside");
+        let path = cache.join("preview.mp4");
+        let moved = cache.join("preview-original.mp4");
+        let external = outside.join("secret.mp4");
+        fs::write(&path, b"original-preview").unwrap();
+        fs::write(&external, b"outside-secret").unwrap();
+
+        let mut opened = open_cached_preview_file(&cache, &path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        symlink(&external, &path).unwrap();
+
+        let mut bytes = Vec::new();
+        opened.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original-preview");
+        assert!(open_cached_preview_file(&cache, &path).is_err());
+
+        fs::remove_dir_all(cache).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     fn program_available(name: &str) -> bool {
@@ -871,6 +1221,7 @@ mod tests {
             token.clone(),
             PreviewHttpEntry {
                 path: path.clone(),
+                cache_root: root.canonicalize().unwrap(),
                 mime_type: "video/mp4".to_string(),
             },
         );

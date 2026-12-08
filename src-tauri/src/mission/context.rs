@@ -7,7 +7,6 @@ use super::{
         MissionAssignment, MissionEvent, MissionEventCursor, MissionEventKind, MissionId,
         MissionSnapshot,
     },
-    mutate_snapshot, snapshot,
     tasks::MissionTaskStatus,
 };
 
@@ -210,42 +209,16 @@ pub(super) fn acknowledge_authority_revision_snapshot(
     Ok(())
 }
 
-pub(crate) fn acknowledge_authority_revision(
+pub(crate) fn build_context_packet_from_snapshot(
     app: &AppHandle,
-    mission_id: &str,
-    agent_id: &str,
-    revision: u64,
-) -> Result<(), String> {
-    let mission_id = MissionId::parse(mission_id)?;
-    mutate_snapshot(app, &mission_id, |snapshot| {
-        acknowledge_authority_revision_snapshot(snapshot, agent_id, revision)
-    })
-}
-
-pub(crate) fn build_context_packet(
-    app: &AppHandle,
-    mission_id: &str,
+    mission_snapshot: &MissionSnapshot,
     agent_id: &str,
     assignment_id: Option<&str>,
 ) -> Result<MissionContextPacket, String> {
-    let mission_id = MissionId::parse(mission_id)?;
-    let mission_snapshot = snapshot(app, mission_id.as_str())?;
+    let mission_id = mission_snapshot.mission().id();
     let (events, cursor) =
-        context_event_window(app, &mission_id, mission_snapshot.event_projection())?;
-    let packet = build_context_packet_from_events(
-        &mission_snapshot,
-        agent_id,
-        assignment_id,
-        &events,
-        cursor,
-    )?;
-    acknowledge_authority_revision(
-        app,
-        mission_id.as_str(),
-        agent_id,
-        packet.authority_revision,
-    )?;
-    Ok(packet)
+        context_event_window(app, mission_id, mission_snapshot.event_projection())?;
+    build_context_packet_from_events(mission_snapshot, agent_id, assignment_id, &events, cursor)
 }
 
 #[cfg(test)]

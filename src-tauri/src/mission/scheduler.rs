@@ -349,6 +349,9 @@ pub(super) fn schedule_once_snapshot(
     now: u64,
     resource_slots: SchedulerResourceSlots,
 ) -> Result<SchedulerTick, String> {
+    // Lease expiry is lifecycle maintenance, not new scheduling. It must run
+    // even while paused or terminal so abandoned workers cannot stay Busy.
+    expire_task_assignments_snapshot(snapshot, now);
     if !matches!(
         snapshot.mission().status(),
         super::model::MissionStatus::Running | super::model::MissionStatus::Replanning
@@ -360,7 +363,6 @@ pub(super) fn schedule_once_snapshot(
             replan_reasons: Vec::new(),
         });
     }
-    expire_task_assignments_snapshot(snapshot, now);
 
     let mut tick = SchedulerTick {
         assignments: Vec::new(),
@@ -594,31 +596,21 @@ pub(super) fn complete_planning_cycle_snapshot(
     ))
 }
 
-pub(crate) fn schedule_once(
-    app: &AppHandle,
-    mission_id: &str,
-    now: u64,
-    resource_slots: SchedulerResourceSlots,
-) -> Result<SchedulerTick, String> {
+pub(crate) fn drive_once(app: &AppHandle, mission_id: &str) -> Result<SchedulerTick, String> {
     let mission_id = MissionId::parse(mission_id)?;
     mutate_snapshot(app, &mission_id, |snapshot| {
-        schedule_once_snapshot(snapshot, now, resource_slots)
+        let workspace = crate::storage::load_workspaces(app)?
+            .into_iter()
+            .find(|workspace| workspace.id == snapshot.mission().workspace_id())
+            .ok_or_else(|| {
+                "Agent Mission workspace is no longer approved in RepoTunnel.".to_string()
+            })?;
+        let system = crate::system_resources::snapshot(&workspace);
+        let backend =
+            runtime_task_workspace_backend(crate::terminal::mission_sparse_task_views_available());
+        let slots = derive_resource_slots(&system, backend);
+        schedule_once_snapshot(snapshot, super::now_millis(), slots)
     })
-}
-
-pub(crate) fn drive_once(app: &AppHandle, mission_id: &str) -> Result<SchedulerTick, String> {
-    let current = super::snapshot(app, mission_id)?;
-    let workspace = crate::storage::load_workspaces(app)?
-        .into_iter()
-        .find(|workspace| workspace.id == current.mission().workspace_id())
-        .ok_or_else(|| {
-            "Agent Mission workspace is no longer approved in RepoTunnel.".to_string()
-        })?;
-    let system = crate::system_resources::snapshot(&workspace);
-    let backend =
-        runtime_task_workspace_backend(crate::terminal::mission_sparse_task_views_available());
-    let slots = derive_resource_slots(&system, backend);
-    schedule_once(app, mission_id, super::now_millis(), slots)
 }
 
 #[cfg(test)]
@@ -658,6 +650,56 @@ mod tests {
             runtime_task_workspace_backend(true),
             TaskWorkspaceBackend::SparseOverlay
         );
+    }
+
+    #[test]
+    fn paused_mission_expires_stale_agent_and_requeues_owned_task_without_scheduling() {
+        let mut snapshot = snapshot();
+        let joined = join_or_reattach_snapshot(
+            &mut snapshot,
+            &["openai-session:paused-expiry".into()],
+            None,
+            10_000,
+        )
+        .unwrap();
+        let task_id = propose_tasks_snapshot(
+            &mut snapshot,
+            vec![MissionTaskProposal::simple(
+                "recover after pause",
+                "src/recover.rs",
+                5,
+            )],
+            11_000,
+        )
+        .unwrap()[0]
+            .id
+            .clone();
+        claim_task_snapshot(&mut snapshot, &task_id, &joined.agent.id, 12_000).unwrap();
+        snapshot
+            .mission_mut()
+            .set_status(super::super::model::MissionStatus::PausedByHuman, 13_000);
+
+        let tick = schedule_once_snapshot(
+            &mut snapshot,
+            12_000 + super::super::agents::TASK_ASSIGNMENT_LEASE_MS + 1,
+            SchedulerResourceSlots::for_scheduler_tests(8, 1),
+        )
+        .unwrap();
+
+        let agent = snapshot
+            .agents()
+            .iter()
+            .find(|agent| agent.id == joined.agent.id)
+            .unwrap();
+        assert_eq!(agent.status, MissionAgentStatus::Offline);
+        assert!(agent.binding.assignment.is_none());
+        assert_eq!(
+            snapshot.task(&task_id).unwrap().status,
+            MissionTaskStatus::Ready
+        );
+        assert!(snapshot.ready_task_ids().contains(&task_id));
+        assert!(tick.assignments.is_empty());
+        snapshot.validate().unwrap();
     }
 
     #[test]

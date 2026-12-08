@@ -31,8 +31,8 @@ impl NormalizedTaskPath {
             ));
         }
 
-        // Normalize both common separators so a path cannot acquire different
-        // authority merely because the request crossed a Unix/Windows boundary.
+        // Normalize separators so Unix and Windows requests cannot gain
+        // different authority from equivalent path spellings.
         let portable = raw.replace('\\', "/");
         if portable.starts_with('/') || portable.starts_with("//") {
             return Err("Absolute task paths are not allowed.".to_string());
@@ -51,6 +51,48 @@ impl NormalizedTaskPath {
             }
         }
         let normalized = components.join("/");
+        if normalized.chars().count() > MAX_SCOPE_PATH_CHARS {
+            return Err(format!(
+                "Task path is too long (maximum {MAX_SCOPE_PATH_CHARS} characters)."
+            ));
+        }
+        Ok(Self(normalized))
+    }
+
+    pub(crate) fn trusted_local(value: impl AsRef<str>) -> Result<Self, String> {
+        let raw = value.as_ref();
+        if raw.contains('\0') {
+            return Err("Task path cannot contain NUL bytes.".to_string());
+        }
+        let portable = raw.replace('\\', "/");
+        if portable.chars().count() > MAX_SCOPE_PATH_CHARS {
+            return Err(format!(
+                "Task path is too long (maximum {MAX_SCOPE_PATH_CHARS} characters)."
+            ));
+        }
+        let absolute = portable.starts_with('/');
+        let drive_prefix = portable
+            .as_bytes()
+            .get(0..2)
+            .filter(|bytes| bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            .map(|_| &portable[..2]);
+        let tail = if drive_prefix.is_some() {
+            &portable[2..]
+        } else {
+            portable.as_str()
+        };
+        let components = tail
+            .split('/')
+            .filter(|component| !component.is_empty() && *component != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        let normalized = if let Some(drive) = drive_prefix {
+            format!("{drive}/{components}")
+        } else if absolute {
+            format!("/{components}")
+        } else {
+            components
+        };
         if normalized.chars().count() > MAX_SCOPE_PATH_CHARS {
             return Err(format!(
                 "Task path is too long (maximum {MAX_SCOPE_PATH_CHARS} characters)."

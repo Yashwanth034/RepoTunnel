@@ -1088,23 +1088,81 @@ fn stage_fingerprint(workspace: &Workspace, paths: &[String]) -> Result<String, 
     Ok(format!("{hash:016x}:{}", material.len()))
 }
 
+fn has_git_action(command: &str, action: &str) -> bool {
+    let words = shlex::split(command)
+        .unwrap_or_else(|| command.split_whitespace().map(str::to_string).collect());
+
+    for (position, word) in words.iter().enumerate() {
+        let executable = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        if !executable.eq_ignore_ascii_case("git") && !executable.eq_ignore_ascii_case("git.exe") {
+            continue;
+        }
+
+        let mut index = position + 1;
+        while index < words.len() {
+            let argument = words[index].as_str();
+            if argument == "--" {
+                break;
+            }
+            if matches!(
+                argument,
+                "-C" | "-c"
+                    | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--exec-path"
+                    | "--config-env"
+                    | "--super-prefix"
+            ) {
+                index += 2;
+                continue;
+            }
+            if argument.starts_with('-') {
+                index += 1;
+                continue;
+            }
+            if argument.eq_ignore_ascii_case(action) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn command_contains_git_action(command: &str, action: &str) -> bool {
+    has_git_action(command, action)
+        || command
+            .to_ascii_lowercase()
+            .contains(&format!("git {action}"))
+}
+
+fn is_github_repo_create_push(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("gh repo create") && lower.contains("--push") {
+        return true;
+    }
+    let words = shlex::split(command)
+        .unwrap_or_else(|| command.split_whitespace().map(str::to_string).collect());
+    words.windows(3).any(|window| {
+        let executable = window[0].rsplit(['/', '\\']).next().unwrap_or(&window[0]);
+        (executable.eq_ignore_ascii_case("gh") || executable.eq_ignore_ascii_case("gh.exe"))
+            && window[1].eq_ignore_ascii_case("repo")
+            && window[2].eq_ignore_ascii_case("create")
+    }) && words.iter().any(|word| word == "--push")
+}
+
 pub(crate) fn validate_ai_terminal_git_command(
     workspace: &Workspace,
     command: &str,
     user_requested_push: bool,
 ) -> Result<(), String> {
-    let lower = command.to_ascii_lowercase();
-    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.contains("git add ")
-        || normalized.ends_with("git add")
-        || normalized.contains("git commit ")
-        || normalized.ends_with("git commit")
+    if command_contains_git_action(command, "add") || command_contains_git_action(command, "commit")
     {
         return Err("Use RepoTunnel's dedicated Git stage/commit tools instead of raw git add/git commit. This keeps AI Auto behavior auditable and ensures the secret guard runs before Git history changes.".to_string());
     }
-    let github_repo_create_push = normalized.contains("gh repo create")
-        && normalized.split_whitespace().any(|part| part == "--push");
-    if normalized.contains("git push") || github_repo_create_push {
+
+    if command_contains_git_action(command, "push") || is_github_repo_create_push(command) {
         if !user_requested_push {
             return Err("Publishing local commits is blocked until the user explicitly asks for the current work to be pushed. AI Auto removes approval popups; it does not grant standing permission to publish changes to a remote repository.".to_string());
         }

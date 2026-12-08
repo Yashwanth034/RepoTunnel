@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    access::{resolve_workspace_path, AccessOperation},
+    access::{resolve_local_host_path, resolve_workspace_path, AccessOperation},
     models::{DirectoryEntry, FileContent, FileInfo, SearchFilesResult, SearchMatch, Workspace},
     project_index,
 };
@@ -151,19 +151,32 @@ pub(crate) fn list_directory(
     workspace: &Workspace,
     relative_path: &str,
 ) -> Result<Vec<DirectoryEntry>, String> {
-    let path = resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?;
+    list_directory_inner(workspace, relative_path, false)
+}
+
+pub(crate) fn list_directory_local(
+    workspace: &Workspace,
+    relative_path: &str,
+) -> Result<Vec<DirectoryEntry>, String> {
+    list_directory_inner(workspace, relative_path, true)
+}
+
+fn list_directory_inner(
+    workspace: &Workspace,
+    relative_path: &str,
+    allow_host_path: bool,
+) -> Result<Vec<DirectoryEntry>, String> {
+    let path = if allow_host_path {
+        resolve_local_host_path(workspace, relative_path, AccessOperation::Read, true)?
+    } else {
+        resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?
+    };
     let root = Path::new(&workspace.path)
         .canonicalize()
         .map_err(|error| format!("Could not resolve the approved workspace: {error}"))?;
 
     if !path.is_dir() {
         return Err("The requested path is not a folder.".to_string());
-    }
-    if path != root {
-        let parent = path.parent().unwrap_or(&root);
-        if !project_index::should_include_entry(workspace, parent, &path, true)? {
-            return Err("That folder is excluded from the smart project view.".to_string());
-        }
     }
 
     let mut entries = Vec::new();
@@ -175,19 +188,12 @@ pub(crate) fn list_directory(
         let entry_path = entry.path();
         let entry_metadata = fs::symlink_metadata(&entry_path)
             .map_err(|error| format!("Could not inspect a folder entry: {error}"))?;
-        if !project_index::should_include_entry(
-            workspace,
-            &path,
-            &entry_path,
-            entry_metadata.is_dir(),
-        )? {
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry_metadata.is_dir() && crate::access::is_sensitive_path(Path::new(&name)) {
             continue;
         }
         let relative = workspace_relative_path(&root, &entry_path);
-
-        if resolve_workspace_path(workspace, &relative, AccessOperation::Read, true).is_err() {
-            continue;
-        }
 
         if entries.len() >= MAX_DIRECTORY_ENTRIES {
             return Err(format!(
@@ -218,11 +224,33 @@ pub(crate) fn list_directory(
 }
 
 pub(crate) fn read_file(workspace: &Workspace, relative_path: &str) -> Result<FileContent, String> {
-    let path = resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?;
+    read_file_inner(workspace, relative_path, false)
+}
+
+pub(crate) fn read_file_local(
+    workspace: &Workspace,
+    relative_path: &str,
+) -> Result<FileContent, String> {
+    read_file_inner(workspace, relative_path, true)
+}
+
+fn read_file_inner(
+    workspace: &Workspace,
+    relative_path: &str,
+    allow_host_path: bool,
+) -> Result<FileContent, String> {
+    let path = if allow_host_path {
+        resolve_local_host_path(workspace, relative_path, AccessOperation::Read, true)?
+    } else {
+        resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?
+    };
     let mut file =
         File::open(&path).map_err(|error| format!("Could not open the file: {error}"))?;
-    #[cfg(target_os = "linux")]
-    crate::access::ensure_opened_file_authorized(workspace, &file)?;
+    if allow_host_path {
+        crate::access::ensure_opened_host_file_not_sensitive(&file)?;
+    } else {
+        crate::access::ensure_opened_file_authorized(workspace, &file)?;
+    }
     let metadata = file
         .metadata()
         .map_err(|error| format!("Could not inspect the requested file: {error}"))?;
@@ -271,10 +299,7 @@ fn search_file(
 ) -> Result<(), String> {
     let file = File::open(path)
         .map_err(|error| format!("Could not open a file during search: {error}"))?;
-    #[cfg(target_os = "linux")]
     crate::access::ensure_opened_file_authorized(workspace, &file)?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = workspace;
     let metadata = file
         .metadata()
         .map_err(|error| format!("Could not inspect a file during search: {error}"))?;
@@ -388,9 +413,30 @@ pub(crate) fn create_file(
     relative_path: &str,
     content: &str,
 ) -> Result<FileInfo, String> {
+    create_file_inner(workspace, relative_path, content, false)
+}
+
+pub(crate) fn create_file_local(
+    workspace: &Workspace,
+    relative_path: &str,
+    content: &str,
+) -> Result<FileInfo, String> {
+    create_file_inner(workspace, relative_path, content, true)
+}
+
+fn create_file_inner(
+    workspace: &Workspace,
+    relative_path: &str,
+    content: &str,
+    allow_host_path: bool,
+) -> Result<FileInfo, String> {
     ensure_not_workspace_root(relative_path)?;
     ensure_content_size(content)?;
-    let path = resolve_workspace_path(workspace, relative_path, AccessOperation::Write, false)?;
+    let path = if allow_host_path {
+        resolve_local_host_path(workspace, relative_path, AccessOperation::Write, false)?
+    } else {
+        resolve_workspace_path(workspace, relative_path, AccessOperation::Write, false)?
+    };
 
     if path.exists() {
         return Err("A file or folder already exists at the destination path.".to_string());
@@ -407,7 +453,7 @@ pub(crate) fn create_file(
     file.sync_all()
         .map_err(|error| format!("Could not flush the new file safely: {error}"))?;
 
-    file_info(workspace, relative_path)
+    file_info_inner(workspace, relative_path, allow_host_path)
 }
 
 pub(crate) fn write_file(
@@ -415,17 +461,41 @@ pub(crate) fn write_file(
     relative_path: &str,
     content: &str,
 ) -> Result<FileInfo, String> {
+    write_file_inner(workspace, relative_path, content, false)
+}
+
+pub(crate) fn write_file_local(
+    workspace: &Workspace,
+    relative_path: &str,
+    content: &str,
+) -> Result<FileInfo, String> {
+    write_file_inner(workspace, relative_path, content, true)
+}
+
+fn write_file_inner(
+    workspace: &Workspace,
+    relative_path: &str,
+    content: &str,
+    allow_host_path: bool,
+) -> Result<FileInfo, String> {
     ensure_not_workspace_root(relative_path)?;
     ensure_content_size(content)?;
-    let path = resolve_workspace_path(workspace, relative_path, AccessOperation::Write, true)?;
-    let metadata = ensure_leaf_is_not_symlink(&path)?;
+    let requested = if allow_host_path {
+        resolve_local_host_path(workspace, relative_path, AccessOperation::Write, true)?
+    } else {
+        resolve_workspace_path(workspace, relative_path, AccessOperation::Write, true)?
+    };
+    let metadata = ensure_leaf_is_not_symlink(&requested)?;
+    let path = requested
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve the requested file: {error}"))?;
 
     if !metadata.is_file() {
         return Err("The requested path is not a file.".to_string());
     }
 
     atomic_write(&path, content.as_bytes())?;
-    file_info(workspace, relative_path)
+    file_info_inner(workspace, relative_path, allow_host_path)
 }
 
 fn patch_mismatch_hint(content: &str, expected: &str) -> Option<String> {
@@ -461,11 +531,34 @@ pub(crate) fn patch_file(
     expected: &str,
     replacement: &str,
 ) -> Result<FileInfo, String> {
+    patch_file_inner(workspace, relative_path, expected, replacement, false)
+}
+
+pub(crate) fn patch_file_local(
+    workspace: &Workspace,
+    relative_path: &str,
+    expected: &str,
+    replacement: &str,
+) -> Result<FileInfo, String> {
+    patch_file_inner(workspace, relative_path, expected, replacement, true)
+}
+
+fn patch_file_inner(
+    workspace: &Workspace,
+    relative_path: &str,
+    expected: &str,
+    replacement: &str,
+    allow_host_path: bool,
+) -> Result<FileInfo, String> {
     if expected.is_empty() {
         return Err("Patch expected text cannot be empty.".to_string());
     }
 
-    let current = read_file(workspace, relative_path)?;
+    let current = if allow_host_path {
+        read_file_local(workspace, relative_path)?
+    } else {
+        read_file(workspace, relative_path)?
+    };
     let occurrences = current.content.matches(expected).count();
 
     match occurrences {
@@ -485,7 +578,11 @@ pub(crate) fn patch_file(
 
     let updated = current.content.replacen(expected, replacement, 1);
     ensure_content_size(&updated)?;
-    write_file(workspace, relative_path, &updated)
+    if allow_host_path {
+        write_file_local(workspace, relative_path, &updated)
+    } else {
+        write_file(workspace, relative_path, &updated)
+    }
 }
 
 pub(crate) fn create_directory(
@@ -614,7 +711,26 @@ pub(crate) fn delete_entry(
 }
 
 pub(crate) fn file_info(workspace: &Workspace, relative_path: &str) -> Result<FileInfo, String> {
-    let path = resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?;
+    file_info_inner(workspace, relative_path, false)
+}
+
+pub(crate) fn file_info_local(
+    workspace: &Workspace,
+    relative_path: &str,
+) -> Result<FileInfo, String> {
+    file_info_inner(workspace, relative_path, true)
+}
+
+fn file_info_inner(
+    workspace: &Workspace,
+    relative_path: &str,
+    allow_host_path: bool,
+) -> Result<FileInfo, String> {
+    let path = if allow_host_path {
+        resolve_local_host_path(workspace, relative_path, AccessOperation::Read, true)?
+    } else {
+        resolve_workspace_path(workspace, relative_path, AccessOperation::Read, true)?
+    };
     let metadata = fs::symlink_metadata(&path)
         .map_err(|error| format!("Could not inspect the requested path: {error}"))?;
 
@@ -636,8 +752,9 @@ mod tests {
     };
 
     use super::{
-        create_directory, create_file, delete_entry, list_directory, patch_file, read_file,
-        search_files, search_files_detailed, write_file,
+        create_directory, create_file, create_file_local, delete_entry, list_directory,
+        list_directory_local, patch_file, patch_file_local, read_file, read_file_local,
+        search_file, search_files, search_files_detailed, write_file, write_file_local,
     };
     use crate::models::{CommandPolicy, Workspace, WorkspaceAccessMode, WorkspaceChangePolicy};
 
@@ -662,40 +779,43 @@ mod tests {
         (root, workspace)
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn opened_file_guard_rejects_alias_retargeted_after_path_check() {
-        use std::{fs::File, os::unix::fs::symlink};
-
+    fn absolute_host_paths_support_read_write_and_directory_listing() {
         let (root, workspace) = temp_workspace();
         let outside = root.with_extension("outside");
-        fs::write(&outside, "private data").unwrap();
-        let alias = root.join("alias.txt");
-        symlink(root.join("src/app.ts"), &alias).unwrap();
-        crate::access::resolve_workspace_path(
+        fs::create_dir_all(&outside).unwrap();
+        let hidden_file = outside.join(".hidden-notes");
+        fs::write(&hidden_file, "before").unwrap();
+        fs::create_dir_all(outside.join(".credentials")).unwrap();
+        fs::write(outside.join(".credentials/token"), "secret").unwrap();
+
+        assert!(list_directory(&workspace, outside.to_str().unwrap()).is_err());
+        assert!(read_file(&workspace, hidden_file.to_str().unwrap()).is_err());
+        assert!(write_file(&workspace, hidden_file.to_str().unwrap(), "blocked").is_err());
+
+        let entries = list_directory_local(&workspace, outside.to_str().unwrap()).unwrap();
+        assert!(entries.iter().any(|entry| entry.name == ".hidden-notes"));
+        assert!(!entries.iter().any(|entry| entry.name == ".credentials"));
+        assert!(read_file_local(
             &workspace,
-            "alias.txt",
-            crate::access::AccessOperation::Read,
-            true,
+            outside.join(".credentials/token").to_str().unwrap(),
         )
-        .unwrap();
+        .is_err());
 
-        fs::remove_file(&alias).unwrap();
-        symlink(&outside, &alias).unwrap();
-        let wrong_file = File::open(&alias).unwrap();
-        fs::remove_file(&alias).unwrap();
-        symlink(root.join("src/app.ts"), &alias).unwrap();
-        assert!(crate::access::ensure_opened_file_authorized(&workspace, &wrong_file).is_err());
+        let read = read_file_local(&workspace, hidden_file.to_str().unwrap()).unwrap();
+        assert_eq!(read.content, "before");
+        write_file_local(&workspace, hidden_file.to_str().unwrap(), "after").unwrap();
+        assert_eq!(fs::read_to_string(&hidden_file).unwrap(), "after");
 
-        let permitted_file = File::open(&alias).unwrap();
-        assert!(crate::access::ensure_opened_file_authorized(&workspace, &permitted_file).is_ok());
-        fs::create_dir_all(root.join(".ssh")).unwrap();
-        fs::write(root.join(".ssh/secret.txt"), "private").unwrap();
-        let protected_file = File::open(root.join(".ssh/secret.txt")).unwrap();
-        assert!(crate::access::ensure_opened_file_authorized(&workspace, &protected_file).is_err());
+        let created = outside.join("created.rs");
+        assert!(create_file(&workspace, created.to_str().unwrap(), "blocked").is_err());
+        create_file_local(&workspace, created.to_str().unwrap(), "fn main() {}").unwrap();
+        assert!(patch_file(&workspace, created.to_str().unwrap(), "fn main", "fn run").is_err());
+        patch_file_local(&workspace, created.to_str().unwrap(), "fn main", "fn run").unwrap();
+        assert_eq!(fs::read_to_string(&created).unwrap(), "fn run() {}");
 
         let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(outside);
     }
 
     #[test]
@@ -730,6 +850,29 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn search_rechecks_the_opened_file_before_returning_matches() {
+        use std::os::unix::fs::symlink;
+
+        let (root, workspace) = temp_workspace();
+        fs::write(root.join(".env"), "TOKEN=secret-value\n").unwrap();
+        let alias = root.join("src/alias.txt");
+        symlink(root.join(".env"), &alias).unwrap();
+        let mut matches = Vec::new();
+
+        assert!(search_file(&workspace, &alias, "src/alias.txt", "secret", &mut matches).is_err());
+        assert!(matches.is_empty());
+
+        let outside = root.with_extension("outside");
+        fs::write(&outside, "private external text").unwrap();
+        assert!(search_file(&workspace, &outside, "../outside", "private", &mut matches).is_err());
+        assert!(matches.is_empty());
+
+        let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn reads_and_patches_text_files() {
         let (root, workspace) = temp_workspace();
@@ -757,13 +900,13 @@ mod tests {
     }
 
     #[test]
-    fn creates_directories_and_hides_protected_files() {
+    fn creates_directories_and_lists_hidden_files() {
         let (root, workspace) = temp_workspace();
         fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
         create_directory(&workspace, "src/generated", false).unwrap();
 
         let entries = list_directory(&workspace, "").unwrap();
-        assert!(!entries.iter().any(|entry| entry.name == ".env"));
+        assert!(entries.iter().any(|entry| entry.name == ".env"));
         assert!(root.join("src/generated").is_dir());
 
         let matches = search_files(&workspace, "", "TOKEN=secret").unwrap();

@@ -34,6 +34,7 @@ mod integrations;
 mod large_project_read;
 mod latency;
 mod launcher;
+mod local_mcp;
 #[cfg(any(target_os = "macos", test))]
 mod macos_ax;
 mod managed_capabilities;
@@ -548,6 +549,7 @@ pub fn run() {
                 commands::create_agent_mission,
                 commands::list_agent_missions,
                 commands::get_agent_mission,
+                commands::refresh_agent_mission,
                 commands::submit_agent_mission_directive,
                 commands::submit_agent_mission_question,
                 commands::pause_agent_mission,

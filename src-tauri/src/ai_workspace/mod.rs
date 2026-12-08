@@ -516,43 +516,6 @@ fn unexpected_task_app_exit_requires_ambiguous(
     }
 }
 
-fn validate_app_task_binding(
-    binding: Option<&crate::task_integrity::command::TaskWorkspaceBinding>,
-    policy: Option<&crate::task_integrity::command::TaskWorkspaceFilesystemPolicy>,
-) -> Result<(), String> {
-    match (binding, policy) {
-        (None, None) => Ok(()),
-        (None, Some(_)) => Err(
-            "Task Integrity refused to adopt an unbound AI Workspace app into an active task. Start a new task-scoped app session instead."
-                .to_string(),
-        ),
-        (Some(_), None) => Err(
-            "Task Integrity refused to reuse a task-bound AI Workspace app outside its task. Reconcile/close it first."
-                .to_string(),
-        ),
-        (Some(binding), Some(policy)) => {
-            if binding.task_id != policy.task_id {
-                return Err(
-                    "Task Integrity AI Workspace app is bound to a different task.".to_string(),
-                );
-            }
-            if binding.scope_revision != policy.scope_revision {
-                return Err(
-                    "Task Integrity AI Workspace app scope revision no longer matches the active task; reuse is blocked until the old overlay is reconciled."
-                        .to_string(),
-                );
-            }
-            if binding.principal_fingerprint != policy.principal_fingerprint {
-                return Err(
-                    "Task Integrity AI Workspace app belongs to a different AI principal."
-                        .to_string(),
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -7039,60 +7002,6 @@ impl AiWorkspaceState {
             .is_some())
     }
 
-    pub(crate) fn validate_app_session_task_policy(
-        &self,
-        app: &AppHandle,
-        workspace_id: &str,
-        app_session_id: &str,
-        policy: Option<&crate::task_integrity::command::TaskWorkspaceFilesystemPolicy>,
-    ) -> Result<(), String> {
-        let (binding, missing_live_view) = {
-            let guard = self
-                .runtime
-                .lock()
-                .map_err(|_| "AI Workspace state is unavailable.".to_string())?;
-            let runtime = guard
-                .as_ref()
-                .filter(|runtime| runtime.workspace_id == workspace_id)
-                .ok_or_else(|| "No AI Workspace is running for this project.".to_string())?;
-            if runtime.primary_app_session_id == app_session_id {
-                (
-                    runtime.primary_task_binding.clone(),
-                    runtime.primary_task_binding.is_some() && runtime.primary_task_view.is_none(),
-                )
-            } else {
-                let application = runtime
-                    .additional_applications
-                    .iter()
-                    .find(|application| application.app_session_id == app_session_id)
-                    .ok_or_else(|| {
-                        "That AI Workspace app_session_id is not running on this shared desktop."
-                            .to_string()
-                    })?;
-                (
-                    application.task_binding.clone(),
-                    application.task_binding.is_some() && application.task_view.is_none(),
-                )
-            }
-        };
-
-        if missing_live_view {
-            if let Some(binding) = binding.as_ref() {
-                crate::terminal::freeze_ambiguous_ai_workspace_task(
-                    app,
-                    workspace_id,
-                    binding,
-                    "Recovered task-bound AI Workspace app has no provable live overlay state.",
-                )?;
-            }
-            return Err(
-                "Task Integrity recovered a task-bound AI Workspace app without provable overlay state; the task is Ambiguous and the app cannot be reused."
-                    .to_string(),
-            );
-        }
-        validate_app_task_binding(binding.as_ref(), policy)
-    }
-
     #[cfg(windows)]
     fn verified_native_app_session_pid(
         &self,
@@ -11080,40 +10989,6 @@ for line in sys.stdin:
                 .expect_err("orphan overlay must fail closed")
                 .contains("without its task binding")
         );
-    }
-
-    #[test]
-    fn task9_live_app_binding_requires_exact_current_task_revision_and_principal() {
-        let binding = crate::task_integrity::command::TaskWorkspaceBinding {
-            task_id: "task-ai-workspace".to_string(),
-            scope_revision: 7,
-            principal_fingerprint: "principal-ai-workspace".to_string(),
-        };
-        let policy = crate::task_integrity::command::TaskWorkspaceFilesystemPolicy {
-            workspace_id: "workspace-ai".to_string(),
-            task_id: binding.task_id.clone(),
-            scope_revision: binding.scope_revision,
-            principal_fingerprint: binding.principal_fingerprint.clone(),
-            real_source_read_only: true,
-            transactional_source_overlay: true,
-            writable_source_scope: Vec::new(),
-        };
-        assert!(super::validate_app_task_binding(Some(&binding), Some(&policy)).is_ok());
-
-        let mut changed_revision = policy.clone();
-        changed_revision.scope_revision += 1;
-        assert!(
-            super::validate_app_task_binding(Some(&binding), Some(&changed_revision))
-                .expect_err("live app must not inherit a changed task revision")
-                .contains("scope revision")
-        );
-
-        assert!(super::validate_app_task_binding(None, Some(&policy))
-            .expect_err("an unrestricted old app must not be adopted by a task")
-            .contains("unbound"));
-        assert!(super::validate_app_task_binding(Some(&binding), None)
-            .expect_err("a task-bound app must not silently become unrestricted")
-            .contains("task-bound"));
     }
 
     #[test]

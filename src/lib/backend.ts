@@ -1845,6 +1845,10 @@ export async function getAgentMission(missionId: string): Promise<AgentMissionSn
   return invoke<AgentMissionSnapshot>("get_agent_mission", { missionId });
 }
 
+export async function refreshAgentMission(missionId: string): Promise<AgentMissionSnapshot> {
+  return invoke<AgentMissionSnapshot>("refresh_agent_mission", { missionId });
+}
+
 export async function createAgentMission(workspaceId: string, goal: string): Promise<AgentMissionSnapshot> {
   return invoke<AgentMissionSnapshot>("create_agent_mission", { workspaceId, goal, autonomyPolicy: "fullLocal" });
 }

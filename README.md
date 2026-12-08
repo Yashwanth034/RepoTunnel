@@ -236,17 +236,17 @@ RepoTunnel does not attempt to bypass operating-system, Android, browser, applic
 
 ## Download
 
-**Current public release: [RepoTunnel v0.4.2](https://github.com/Yashwanth034/RepoTunnel/releases/tag/v0.4.2)**
+**Current public release: [RepoTunnel v0.4.3](https://github.com/Yashwanth034/RepoTunnel/releases/tag/v0.4.3)**
 
 | Platform | Package |
 | --- | --- |
-| **Debian / Ubuntu / Linux Mint x64** | [`.deb`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel_0.4.2_amd64.deb) |
-| **Fedora / RPM-based Linux x64** | [`.rpm`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel-0.4.2-1.x86_64.rpm) |
-| **Other compatible Linux x64** | [`.AppImage`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel_0.4.2_amd64.AppImage) |
+| **Debian / Ubuntu / Linux Mint x64** | [`.deb`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.3/RepoTunnel_0.4.3_amd64.deb) |
+| **Fedora / RPM-based Linux x64** | [`.rpm`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.3/RepoTunnel-0.4.3-1.x86_64.rpm) |
+| **Other compatible Linux x64** | [`.AppImage`](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.3/RepoTunnel_0.4.3_amd64.AppImage) |
 
 **Windows and macOS installers are currently unavailable** in all published releases pending native installation and security verification.
 
-The release also provides Linux updater signatures, `latest.json`, and [SHA-256 checksums](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.2/RepoTunnel-SHA256SUMS.txt).
+The release also provides Linux updater signatures, `latest.json`, and [SHA-256 checksums](https://github.com/Yashwanth034/RepoTunnel/releases/download/v0.4.3/RepoTunnel-SHA256SUMS.txt).
 
 No RepoTunnel account is required.
 

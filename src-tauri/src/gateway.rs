@@ -682,6 +682,15 @@ async fn register_oauth_client(
     ))
 }
 
+// OAuth state is opaque client data and must be returned unchanged. Keep a
+// generous byte bound for providers with larger signed state payloads without
+// allowing an unbounded value to inflate the authorization redirect.
+const MAX_OAUTH_STATE_BYTES: usize = 8 * 1024;
+
+fn oauth_state_within_limit(state: Option<&str>) -> bool {
+    state.is_none_or(|value| value.len() <= MAX_OAUTH_STATE_BYTES)
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct OAuthAuthorizeQuery {
     response_type: String,
@@ -732,11 +741,7 @@ async fn authorize_oauth_client(
         ));
     }
 
-    if request
-        .state
-        .as_ref()
-        .is_some_and(|state| state.len() > 1024)
-    {
+    if !oauth_state_within_limit(request.state.as_deref()) {
         return Err((
             StatusCode::BAD_REQUEST,
             "OAuth state value is too large.".to_string(),
@@ -1138,9 +1143,53 @@ mod tests {
         bind_machine_session, host_is_allowed, machine_mcp_message_allowed,
         machine_session_fingerprint, machine_session_not_owned_by_other_bearer,
         machine_session_owned, machine_session_principal, machine_session_request_permitted,
-        machine_source_owner, mcp_request_path, origin_is_allowed, request_origin_is_authorized,
-        secure_tunnel_request_authorized,
+        machine_source_owner, mcp_request_path, oauth_redirect, oauth_state_within_limit,
+        origin_is_allowed, request_origin_is_authorized, secure_tunnel_request_authorized,
+        MAX_OAUTH_STATE_BYTES,
     };
+
+    #[test]
+    fn oauth_state_accepts_large_values_but_keeps_a_strict_byte_limit() {
+        assert!(oauth_state_within_limit(None));
+        assert!(oauth_state_within_limit(Some(&"s".repeat(1024))));
+        assert!(oauth_state_within_limit(Some(
+            &"s".repeat(MAX_OAUTH_STATE_BYTES)
+        )));
+        assert!(!oauth_state_within_limit(Some(
+            &"s".repeat(MAX_OAUTH_STATE_BYTES + 1)
+        )));
+        // The limit is measured in bytes, not Unicode scalar values.
+        assert!(!oauth_state_within_limit(Some(
+            &"é".repeat(MAX_OAUTH_STATE_BYTES / 2 + 1)
+        )));
+    }
+
+    #[test]
+    fn oauth_redirect_preserves_large_state_exactly() {
+        use axum::{http::header::LOCATION, response::IntoResponse};
+
+        let original = format!("gemini-state.{}", "x".repeat(2 * 1024));
+        let response = oauth_redirect(
+            "https://client.example/callback",
+            &[("state", original.as_str())],
+        )
+        .expect("valid callback URI")
+        .into_response();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .expect("redirect location")
+            .to_str()
+            .expect("valid redirect header");
+        let parsed = url::Url::parse(location).expect("valid redirect URL");
+        let returned_state = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .expect("state query parameter")
+            .1;
+
+        assert_eq!(returned_state, original);
+    }
 
     #[test]
     fn mcp_auth_guard_covers_local_and_forwarded_mcp_paths() {
@@ -1382,7 +1431,7 @@ mod tests {
         };
         use rmcp::{
             handler::server::ServerHandler,
-            model::ServerInfo,
+            model::ServerConfig,
             tool, tool_router,
             transport::{
                 streamable_http_client::{
@@ -1406,8 +1455,8 @@ mod tests {
         }
         #[rmcp::tool_handler]
         impl ServerHandler for Demo {
-            fn get_info(&self) -> ServerInfo {
-                ServerInfo::default()
+            fn get_info(&self) -> ServerConfig {
+                ServerConfig::default()
             }
         }
         let service: StreamableHttpService<Demo, LocalSessionManager> = StreamableHttpService::new(
@@ -1466,7 +1515,7 @@ mod tests {
             StreamableHttpClientTransportConfig::with_uri(endpoint)
                 .auth_header("test-session-bound-bearer"),
         );
-        let client = rmcp::model::ClientInfo::default()
+        let client = rmcp::model::ClientConfig::default()
             .serve(transport)
             .await
             .unwrap();

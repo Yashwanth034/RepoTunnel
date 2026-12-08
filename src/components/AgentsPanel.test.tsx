@@ -11,6 +11,7 @@ const appSource = readFileSync("src/App.tsx", "utf8");
 const backend = vi.hoisted(() => ({
   listAgentMissions: vi.fn(),
   getAgentMission: vi.fn(),
+  refreshAgentMission: vi.fn(),
   createAgentMission: vi.fn(),
   archiveAgentMission: vi.fn(),
   restoreArchivedAgentMission: vi.fn(),
@@ -28,7 +29,12 @@ const backend = vi.hoisted(() => ({
   acceptAgentMissionResult: vi.fn(),
 }));
 
+const eventBridge = vi.hoisted(() => ({
+  listen: vi.fn(),
+}));
+
 vi.mock("../lib/backend", () => backend);
+vi.mock("@tauri-apps/api/event", () => eventBridge);
 
 import AppSidebar from "./AppSidebar";
 import AgentsPanel from "./AgentsPanel";
@@ -44,6 +50,13 @@ const workspace: Workspace = {
   accessMode: "readWrite",
   changePolicy: "review",
   commandPolicy: "automatic",
+};
+
+const secondWorkspace: Workspace = {
+  ...workspace,
+  id: "workspace-2",
+  name: "Another project",
+  path: "/another-project",
 };
 
 const summary = {
@@ -169,8 +182,22 @@ async function renderAgents(initialSnapshot = snapshot(), summaries: unknown[] =
   return host;
 }
 
+function WorkspaceSwitchHarness() {
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = React.useState(workspace.id);
+  return (
+    <AgentsPanel
+      workspaces={[workspace, secondWorkspace]}
+      selectedWorkspaceId={selectedWorkspaceId}
+      onSelectWorkspace={setSelectedWorkspaceId}
+      onNotice={vi.fn()}
+    />
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  backend.refreshAgentMission.mockResolvedValue(snapshot());
+  eventBridge.listen.mockResolvedValue(vi.fn());
   backend.createAgentMission.mockResolvedValue(snapshot());
   backend.archiveAgentMission.mockResolvedValue(snapshot({ mission: { ...snapshot().mission, status: "stoppedByHuman", archived: true } }));
   backend.restoreArchivedAgentMission.mockResolvedValue(snapshot({ mission: { ...snapshot().mission, status: "stoppedByHuman", archived: false } }));
@@ -378,27 +405,142 @@ describe("Agents / Mission Control", () => {
     expect(view.textContent).toContain("UI and scale gates remain.");
   });
 
-  it("refreshes the selected Mission promptly while autonomous agents continue working", async () => {
+  it("refreshes only the selected Mission when its persisted update event arrives", async () => {
     const view = await renderAgents();
-    backend.getAgentMission.mockResolvedValue(
-      snapshot({
-        progress: {
-          ...snapshot().progress,
-          registeredAgentCount: 5,
-          activeAgentCount: 4,
-          knownTaskCount: 6,
-          verifiedTaskCount: 3,
-        },
-      }),
-    );
+    const updated = snapshot({
+      progress: {
+        ...snapshot().progress,
+        registeredAgentCount: 5,
+        activeAgentCount: 4,
+        knownTaskCount: 6,
+        verifiedTaskCount: 3,
+      },
+    });
+    backend.getAgentMission.mockResolvedValue(updated);
+    const listener = eventBridge.listen.mock.calls[0]?.[1] as
+      | ((event: { payload: string }) => void)
+      | undefined;
+    expect(listener).toBeTypeOf("function");
 
     await act(async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 650));
+      listener?.({ payload: "another-mission" });
+      await Promise.resolve();
     });
+    expect(backend.getAgentMission).toHaveBeenCalledTimes(1);
 
-    expect(backend.getAgentMission.mock.calls.length).toBeGreaterThan(1);
+    await act(async () => {
+      listener?.({ payload: "mission-1" });
+      await Promise.resolve();
+    });
+    expect(backend.getAgentMission).toHaveBeenCalledTimes(2);
     expect(view.textContent).toContain("4 / 5");
     expect(view.textContent).toContain("3 / 6");
+  });
+
+  it("reconciles worker leases on the five-second visible-view fallback", async () => {
+    const view = await renderAgents();
+    const refreshed = snapshot({
+      progress: {
+        ...snapshot().progress,
+        registeredAgentCount: 4,
+        activeAgentCount: 1,
+      },
+    });
+    backend.refreshAgentMission.mockResolvedValue(refreshed);
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 5_100));
+    });
+    expect(backend.refreshAgentMission).toHaveBeenCalledWith("mission-1");
+    expect(view.textContent).toContain("1 / 4");
+  }, 10_000);
+
+  it("copies a ready-to-use MCP worker prompt for another Agents conversation", async () => {
+    const offline = snapshot({
+      progress: { ...snapshot().progress, activeAgentCount: 0 },
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const view = await renderAgents(offline);
+    const copy = Array.from(view.querySelectorAll("button"))
+      .find((button) => button.textContent === "Copy worker prompt");
+
+    await act(async () => {
+      copy?.click();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0][0]).toContain("Mission ID: mission-1");
+    expect(writeText.mock.calls[0][0]).toContain("agent_mission_agent");
+    expect(writeText.mock.calls[0][0]).toContain("agent_context_packet");
+    expect(writeText.mock.calls[0][0]).toContain("Do not switch to GPT Agents or Team Mode.");
+    expect(view.querySelector('[aria-label="Worker connection instructions"]')).not.toBeNull();
+  });
+
+  it("clears the previous project's Mission while the next project's Missions load", async () => {
+    let resolveSecondList: ((items: typeof summary[]) => void) | null = null;
+    const secondList = new Promise<typeof summary[]>((resolve) => {
+      resolveSecondList = resolve;
+    });
+    backend.listAgentMissions.mockImplementation((workspaceId: string) =>
+      workspaceId === "workspace-2" ? secondList : Promise.resolve([summary]),
+    );
+    backend.getAgentMission.mockImplementation((missionId: string) =>
+      Promise.resolve(snapshot({
+        mission: {
+          ...snapshot().mission,
+          id: missionId,
+          workspaceId: missionId === "mission-2" ? "workspace-2" : "workspace-1",
+          goal: missionId === "mission-2" ? "Workspace two mission" : "Workspace one mission",
+        },
+      })),
+    );
+
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root?.render(<WorkspaceSwitchHarness />);
+    });
+    await flush();
+    expect(host.textContent).toContain("Workspace one mission");
+
+    const projectSelect = host.querySelector<HTMLSelectElement>(".agents-project-row select");
+    await act(async () => {
+      if (projectSelect) {
+        projectSelect.value = "workspace-2";
+        projectSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      await Promise.resolve();
+    });
+    expect(host.textContent).not.toContain("Workspace one mission");
+    expect(host.querySelector(".agents-overview")).toBeNull();
+
+    backend.getAgentMission.mockImplementation(() =>
+      Promise.resolve(snapshot({
+        mission: {
+          ...snapshot().mission,
+          id: "mission-2",
+          workspaceId: "workspace-2",
+          goal: "Workspace two mission",
+        },
+      })),
+    );
+    await act(async () => {
+      resolveSecondList?.([{
+        ...summary,
+        id: "mission-2",
+        workspaceId: "workspace-2",
+        goal: "Workspace two mission",
+      }]);
+      await Promise.resolve();
+    });
+    await flush();
+    expect(host.textContent).toContain("Workspace two mission");
+    expect(host.textContent).not.toContain("Workspace one mission");
   });
 
   it("does not let an older slow Mission selection overwrite the latest selection", async () => {

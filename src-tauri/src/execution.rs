@@ -21,7 +21,6 @@ use tauri::{path::BaseDirectory, AppHandle, Manager};
 #[cfg(not(target_os = "linux"))]
 use crate::platform_sandbox::{self, NetworkPolicy};
 use crate::{
-    access::{resolve_workspace_path, AccessOperation},
     models::{
         CommandOutcome, CommandPolicy, CommandPreset, CommandRecord, CommandStatus,
         ExecutionStatus, Workspace,
@@ -478,6 +477,114 @@ pub(crate) fn execution_status() -> ExecutionStatus {
     }
 }
 
+fn copy_authorized_project_file(
+    workspace: &Workspace,
+    source: &Path,
+    destination: &Path,
+    remaining_budget: u64,
+) -> Result<Option<u64>, String> {
+    let before = match fs::symlink_metadata(source) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => metadata,
+        _ => return Ok(None),
+    };
+    if before.len() > COPY_FILE_LIMIT_BYTES {
+        return Ok(None);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut input = match options.open(source) {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    let opened = input
+        .metadata()
+        .map_err(|error| format!("Could not inspect opened project file for sandbox: {error}"))?;
+    if !opened.is_file() || opened.len() != before.len() || opened.len() > COPY_FILE_LIMIT_BYTES {
+        return Ok(None);
+    }
+    if opened.len() > remaining_budget {
+        return Err(
+            "The project is too large to prepare a safe disposable command sandbox.".to_string(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev() || before.ino() != opened.ino() || opened.nlink() != 1 {
+            return Ok(None);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if before.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (before.file_index().is_some() && before.file_index() != opened.file_index())
+            || (before.volume_serial_number().is_some()
+                && before.volume_serial_number() != opened.volume_serial_number())
+            || opened.number_of_links().is_some_and(|count| count != 1)
+        {
+            return Ok(None);
+        }
+    }
+    if crate::access::ensure_opened_file_authorized(workspace, &input).is_err() {
+        return Ok(None);
+    }
+
+    let mut destination_options = fs::OpenOptions::new();
+    destination_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        destination_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let result = (|| -> Result<u64, String> {
+        let mut output = destination_options
+            .open(destination)
+            .map_err(|error| format!("Could not create sandbox project file: {error}"))?;
+        let copied = std::io::copy(&mut input, &mut output).map_err(|error| {
+            format!("Could not copy project file into command sandbox: {error}")
+        })?;
+        output
+            .sync_all()
+            .map_err(|error| format!("Could not flush sandbox project file: {error}"))?;
+        let after = input
+            .metadata()
+            .map_err(|error| format!("Could not recheck opened project file: {error}"))?;
+        if copied != opened.len()
+            || after.len() != opened.len()
+            || after.modified().ok() != opened.modified().ok()
+        {
+            return Err(
+                "Project file changed while it was copied into the command sandbox.".to_string(),
+            );
+        }
+        Ok(copied)
+    })();
+
+    match result {
+        Ok(copied) => Ok(Some(copied)),
+        Err(error) => {
+            let _ = fs::remove_file(destination);
+            Err(error)
+        }
+    }
+}
+
 fn copy_workspace_tree(
     workspace: &Workspace,
     source_root: &Path,
@@ -518,7 +625,6 @@ fn copy_workspace_tree(
         let relative = source_path
             .strip_prefix(source_root)
             .map_err(|_| "Could not resolve a project path for command execution.".to_string())?;
-        let relative_text = relative.to_string_lossy().replace('\\', "/");
         let destination = destination_root.join(relative);
 
         if file_type.is_dir() {
@@ -537,30 +643,17 @@ fn copy_workspace_tree(
             continue;
         }
 
-        // Reuse RepoTunnel's protected-path checks before copying any file into the execution sandbox.
-        if resolve_workspace_path(workspace, &relative_text, AccessOperation::Read, true).is_err() {
-            continue;
-        }
-        let metadata = entry.metadata().map_err(|error| {
-            format!("Could not inspect a project file for command execution: {error}")
-        })?;
-        if metadata.len() > COPY_FILE_LIMIT_BYTES {
-            continue;
-        }
-        budget.bytes = budget.bytes.saturating_add(metadata.len());
-        if budget.bytes > COPY_TOTAL_LIMIT_BYTES {
-            return Err(
-                "The project is too large to prepare a safe disposable command sandbox."
-                    .to_string(),
-            );
-        }
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not prepare a sandbox directory: {error}"))?;
         }
-        fs::copy(&source_path, &destination).map_err(|error| {
-            format!("Could not copy a project file into the command sandbox: {error}")
-        })?;
+        let remaining_budget = COPY_TOTAL_LIMIT_BYTES.saturating_sub(budget.bytes);
+        let Some(copied_bytes) =
+            copy_authorized_project_file(workspace, &source_path, &destination, remaining_budget)?
+        else {
+            continue;
+        };
+        budget.bytes = budget.bytes.saturating_add(copied_bytes);
     }
     Ok(())
 }
@@ -1414,9 +1507,67 @@ pub(crate) fn reject_command(app: &AppHandle, command_id: &str) -> Result<Comman
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_command_status, safe_script_name, DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS,
+        classify_command_status, copy_authorized_project_file, safe_script_name,
+        DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS,
     };
-    use crate::models::CommandStatus;
+    use crate::models::{
+        CommandPolicy, CommandStatus, Workspace, WorkspaceAccessMode, WorkspaceChangePolicy,
+    };
+    use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_sandbox_copy_rejects_sensitive_hardlinks_and_outside_files() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            id: "execution-copy-test".to_string(),
+            name: "Execution copy test".to_string(),
+            path: root.path().to_string_lossy().into_owned(),
+            added_at: 0,
+            access_mode: WorkspaceAccessMode::ReadWrite,
+            change_policy: WorkspaceChangePolicy::Automatic,
+            command_policy: CommandPolicy::Automatic,
+        };
+
+        let ordinary = root.path().join("src.ts");
+        fs::write(&ordinary, b"safe source").unwrap();
+        let safe_copy = destination.path().join("src.ts");
+        assert_eq!(
+            copy_authorized_project_file(&workspace, &ordinary, &safe_copy, 1024).unwrap(),
+            Some(11)
+        );
+        assert_eq!(fs::read(safe_copy).unwrap(), b"safe source");
+
+        let capped_copy = destination.path().join("capped.ts");
+        assert!(copy_authorized_project_file(&workspace, &ordinary, &capped_copy, 1).is_err());
+        assert!(!capped_copy.exists());
+
+        let secret = root.path().join(".env");
+        fs::write(&secret, b"TOKEN=private").unwrap();
+        let alias = root.path().join("alias.ts");
+        fs::hard_link(&secret, &alias).unwrap();
+        let rejected = destination.path().join("alias.ts");
+        assert_eq!(
+            copy_authorized_project_file(&workspace, &alias, &rejected, 1024).unwrap(),
+            None
+        );
+        assert!(!rejected.exists());
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_source = outside.path().join("outside.ts");
+        fs::write(&outside_source, b"outside").unwrap();
+        assert_eq!(
+            copy_authorized_project_file(
+                &workspace,
+                &outside_source,
+                &destination.path().join("outside.ts"),
+                1024
+            )
+            .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn only_build_test_and_validation_scripts_are_discovered() {
